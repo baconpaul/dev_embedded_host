@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "core/embedded/device.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -116,17 +130,26 @@ TEST_CASE("handheld: parents exist and PUSHABLE matches a child button")
         bool pushable = e.flags & CLAP_EMBEDDED_HARDWARE_FLAG_PUSHABLE;
         CHECK(pushable == hasChildButton(d, e.id));
     }
-    for (auto [stick, ringId] : {std::pair{ids::kStickL, ids::kStickLRing},
-                                 std::pair{ids::kStickR, ids::kStickRRing}}) {
+    struct Ring
+    {
+        clap_id stick, ring;
+        uint32_t role;
+    };
+    for (auto [stick, ringId, role] :
+         {Ring{ids::kStickL, ids::kStickLRing, CLAP_EMBEDDED_HARDWARE_OUTPUT_LED_STICK_L},
+          Ring{ids::kStickR, ids::kStickRRing, CLAP_EMBEDDED_HARDWARE_OUTPUT_LED_STICK_R}}) {
         auto *ring = d.element(ringId);
         REQUIRE(ring);
         CHECK(ring->kind == CLAP_EMBEDDED_HARDWARE_KIND_LED_RING);
         CHECK(ring->parent_id == stick);
+        CHECK(ring->role == role);
+        CHECK(d.byRole(role) == ring);
         auto *light = d.light((size_t)d.elementIndex(ringId));
         REQUIRE(light);
         CHECK(light->pixel_count == 1);
         CHECK(light->arc_start_deg == 0);
-        CHECK(light->arc_sweep_deg == 360);
+        // a full ring of n pixels sweeps 360 * (n - 1) / n to its last pixel's centre
+        CHECK(light->arc_sweep_deg == 0);
     }
     CHECK(d.element(ids::kMenu)->flags & CLAP_EMBEDDED_HARDWARE_FLAG_HOST_SHARED);
 }
@@ -193,7 +216,7 @@ TEST_CASE("handheld: padding and reserved fields are zero")
         CHECK(zeroed(x.axes.reserved));
     }
     CHECK(zeroed(d.info.reserved));
-    CHECK(parseHexColor(d.housingColor));
+    CHECK(isHexColor(d.housingColor));
 }
 
 TEST_CASE("event types per kind follow the header")
@@ -216,7 +239,10 @@ TEST_CASE("event types per kind follow the header")
     CHECK(outputEventTypes(e) == std::vector<uint16_t>{CLAP_EMBEDDED_HARDWARE_EVENT_PIXELS});
     e.kind = CLAP_EMBEDDED_HARDWARE_KIND_DISPLAY;
     CHECK(outputEventTypes(e) == std::vector<uint16_t>{CLAP_EMBEDDED_HARDWARE_EVENT_TEXT});
-    CHECK(parseHexColor("#A0b1C2"));
-    CHECK_FALSE(parseHexColor("a0b1c2"));
-    CHECK_FALSE(parseHexColor("#a0b1cg"));
+    CHECK(fullRingSweep(1) == 0);
+    CHECK(fullRingSweep(4) == 270);
+    CHECK(fullRingSweep(24) == 345);
+    CHECK(isHexColor("#A0b1C2"));
+    CHECK_FALSE(isHexColor("a0b1c2"));
+    CHECK_FALSE(isHexColor("#a0b1cg"));
 }

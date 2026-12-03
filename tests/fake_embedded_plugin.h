@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_TESTS_FAKE_EMBEDDED_PLUGIN_H
 #define DEH_TESTS_FAKE_EMBEDDED_PLUGIN_H
 
@@ -10,6 +24,7 @@
 
 #include <clap/ext/draft/embedded-hardware.h>
 
+#include <cstddef>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -40,7 +55,6 @@ template <typename T> std::vector<uint8_t> bytesOf(const T &ev)
 // a minimal plugin side of the extension, with knobs to make it misbehave
 struct Plugin
 {
-    // knobs
     bool queryInInit{true};
     bool pluginSide{true};
     std::function<uint32_t(clap_id, uint16_t)> inputRoute = [](clap_id, uint16_t) {
@@ -56,8 +70,18 @@ struct Plugin
     // what each render draws, with renders counting from 1
     std::function<uint32_t(uint32_t x, uint32_t y, uint32_t render)> paint =
         [](uint32_t, uint32_t, uint32_t render) { return 0x00102030u + render; };
-    // words written past the end of the last row
+    // words written past the end of the last row, and before the first
     uint32_t overdraw{0};
+    uint32_t underdraw{0};
+    // writes a rect into the damage slot just past damage_capacity
+    bool damagePastCapacity{false};
+    // changes the plugin side it offers, e.g. to leave a function null
+    std::function<void(clap_plugin_embedded_hardware_t &)> editExtension;
+    // asks for a DISPLAY detail in init with this many bytes too few
+    uint32_t detailShortBy{0};
+    // calls routing_changed in init, before asking for the space
+    bool routingChangedInInit{false};
+    bool activateFails{false};
     // outputs sent at the next process or process_main_thread
     std::vector<std::vector<uint8_t>> audioOut, mainOut;
     // requests a frame from inside each render
@@ -65,7 +89,6 @@ struct Plugin
     // calls a [main-thread] host function from process()
     bool mainCallFromAudio{false};
 
-    // what happened
     std::vector<Received> audioIn, mainIn;
     std::vector<std::pair<clap_id, uint16_t>> inputAsks, outputAsks;
     std::vector<std::string> calls;
@@ -81,6 +104,7 @@ struct Plugin
     const clap_host_embedded_hardware_t *hw{nullptr};
     const clap_host_event_registry_t *registry{nullptr};
     clap_plugin_t plugin{};
+    clap_plugin_embedded_hardware_t ext{};
 
     static Plugin *self(const clap_plugin_t *p) { return static_cast<Plugin *>(p->plugin_data); }
 
@@ -112,6 +136,9 @@ struct Plugin
     void bind(const clap_host_t *h)
     {
         host = h;
+        ext = extension();
+        if (editExtension)
+            editExtension(ext);
         plugin.desc = descriptor();
         plugin.plugin_data = this;
         plugin.init = [](const clap_plugin_t *p) {
@@ -121,13 +148,23 @@ struct Plugin
                 s->host->get_extension(s->host, CLAP_EXT_EMBEDDED_HARDWARE));
             s->registry = static_cast<const clap_host_event_registry_t *>(
                 s->host->get_extension(s->host, CLAP_EXT_EVENT_REGISTRY));
+            if (s->routingChangedInInit)
+                s->hw->routing_changed(s->host);
             if (s->queryInInit)
                 s->query();
+            if (s->detailShortBy) {
+                clap_embedded_hardware_detail_display_t d{};
+                s->hw->get_element_detail(s->host, deh::embedded::ids::kScreen,
+                                          CLAP_EMBEDDED_HARDWARE_DETAIL_DISPLAY, &d.header,
+                                          (uint32_t)sizeof(d) - s->detailShortBy);
+            }
             s->inInit = false;
             return true;
         };
         plugin.destroy = [](const clap_plugin_t *p) { self(p)->calls.push_back("destroy"); };
-        plugin.activate = [](const clap_plugin_t *, double, uint32_t, uint32_t) { return true; };
+        plugin.activate = [](const clap_plugin_t *p, double, uint32_t, uint32_t) {
+            return !self(p)->activateFails;
+        };
         plugin.deactivate = [](const clap_plugin_t *) {};
         plugin.start_processing = [](const clap_plugin_t *p) {
             self(p)->calls.push_back("start_processing");
@@ -148,7 +185,7 @@ struct Plugin
         };
         plugin.get_extension = [](const clap_plugin_t *p, const char *id) -> const void * {
             if (self(p)->pluginSide && !std::strcmp(id, CLAP_EXT_EMBEDDED_HARDWARE))
-                return &extension();
+                return &self(p)->ext;
             return nullptr;
         };
         plugin.on_main_thread = [](const clap_plugin_t *) {};
@@ -220,6 +257,10 @@ struct Plugin
                     data + (size_t)(frame->height - 1) * px->stride_bytes + frame->width * 4);
                 for (uint32_t k = 0; k < s->overdraw; ++k)
                     end[k] = 0xffffffffu;
+                for (uint32_t k = 1; k <= s->underdraw; ++k)
+                    reinterpret_cast<uint32_t *>(data)[-(ptrdiff_t)k] = 0xffffffffu;
+                if (s->damagePastCapacity)
+                    px->damage[px->damage_capacity] = {5, 5, 0, 0};
                 if (s->animate)
                     s->hw->display_request_frame(s->host, id);
                 return s->renderResult;

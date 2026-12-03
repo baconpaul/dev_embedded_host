@@ -1,13 +1,27 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_APP_REMOTE_CONTROLS_VIEW_H
 #define DEH_APP_REMOTE_CONTROLS_VIEW_H
 
+#include "canvas_view.h"
+
 #include "canvas/canvas.h"
-#include "core/platform.h"
 #include "core/plugin_instance.h"
 
 #include <array>
 #include <functional>
-#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,6 +34,8 @@ constexpr int kRemoteSlots = CLAP_REMOTE_CONTROLS_COUNT;
 struct RemoteSlotModel
 {
     bool present{false};
+    // shown, dimmed, but not editable
+    bool readOnly{false};
     std::string name;
     std::string value;
     double normalised{0};
@@ -80,7 +96,7 @@ double remoteDragValue(const ParamRange &r, double start, double dyPixels, bool 
 double remoteStepValue(const ParamRange &r, double value, double notches, bool fine);
 
 // the plugin's remote control pages in a host-drawn window
-class RemoteControlsView : public CanvasWindowListener, public PluginInstance::Observer
+class RemoteControlsView : public CanvasView, public PluginInstance::Observer
 {
   public:
     RemoteControlsView(Platform &platform, PluginInstance &instance,
@@ -90,8 +106,7 @@ class RemoteControlsView : public CanvasWindowListener, public PluginInstance::O
     bool open(std::string &err);
     // ends any drag, then closes the window; safe to call twice
     void close();
-    bool isOpen() const { return window_ != nullptr; }
-    void hide();
+    void hide() override;
 
     RemoteViewModel model() const;
     void setPage(int index);
@@ -105,7 +120,6 @@ class RemoteControlsView : public CanvasWindowListener, public PluginInstance::O
     void onMouseMove(int x, int y, uint32_t mods) override;
     void onWheel(int x, int y, double dy, uint32_t mods) override;
     void onKey(KeyCode key, bool down, bool repeat, uint32_t mods) override;
-    void onCloseRequested() override;
 
     void paramValueChanged(clap_id id, double value) override;
     void paramsRescanned(clap_param_rescan_flags flags) override;
@@ -135,15 +149,12 @@ class RemoteControlsView : public CanvasWindowListener, public PluginInstance::O
     void readValues();
     ParamRange range(const Slot &s) const;
     int slotAt(int x, int y) const;
-    void invalidate();
+    // present and not read-only
+    bool editable(int slot) const;
     void editOnce(int slot, double value);
     void endDrag();
     void movePage(int delta);
 
-    Platform &platform_;
-    PluginInstance &instance_;
-    std::function<void()> onClosed_;
-    std::unique_ptr<CanvasWindow> window_;
     bool observing_{false};
 
     std::unordered_map<clap_id, clap_param_info_t> info_;
@@ -154,9 +165,6 @@ class RemoteControlsView : public CanvasWindowListener, public PluginInstance::O
     int selected_{0};
 
     RemoteViewModel painted_;
-    double paintedScale_{0};
-    int paintedWidth_{0};
-    int paintedHeight_{0};
 
     int dragSlot_{-1};
     int dragStartY_{0};

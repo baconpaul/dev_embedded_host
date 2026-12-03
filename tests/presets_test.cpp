@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "app/preset_browser_view.h"
 #include "app/preset_tree.h"
 #include "core/presets.h"
@@ -298,8 +312,113 @@ TEST_CASE("preset cache round trips and is keyed by plugin version")
     CHECK_FALSE(presets::loadCache(dir, "test.nothing", "1.0", loaded));
 
     CHECK_FALSE(presets::parse("something else\n", back, err));
-    CHECK_FALSE(presets::parse("deh-presets 1\nwhat\tis this\n", back, err));
+    CHECK_FALSE(presets::parse("deh-presets 2\nwhat\tis this\nend\n", back, err));
     CHECK(presets::cacheFile("/c", "org.x/y z") == "/c/org.x_y_z.presets");
+}
+
+TEST_CASE("a preset cache cut short anywhere parses or fails cleanly")
+{
+    TempDir t;
+    gFake = {};
+    auto ix = scanned(t);
+    auto text = presets::serialise(ix);
+    REQUIRE(text.size() > 200);
+    presets::Index back;
+    std::string err;
+    CHECK_FALSE(presets::parse("", back, err));
+    CHECK_FALSE(presets::parse("deh-presets", back, err));
+    CHECK_FALSE(presets::parse("deh-presets 2", back, err));
+    REQUIRE(presets::parse("deh-presets 2\nend", back, err));
+    CHECK(back.presets.empty());
+    // only the whole file, with or without its last newline, parses
+    for (size_t cut = 0; cut + 1 < text.size(); ++cut) {
+        CAPTURE(cut);
+        CHECK_FALSE(presets::parse(text.substr(0, cut), back, err));
+        CHECK_FALSE(err.empty());
+    }
+    CHECK(presets::parse(text.substr(0, text.size() - 1), back, err));
+    CHECK(back.presets.size() == ix.presets.size());
+    CHECK_FALSE(presets::parse(text + "error\tlate\n", back, err));
+}
+
+TEST_CASE("a preset cache with stray tabs or bad numbers is refused")
+{
+    presets::Index back;
+    std::string err;
+    std::string head = "deh-presets 2\nplugin\tp\t1.0\t5\n";
+    auto parses = [&](const std::string &body) {
+        return presets::parse(head + body + "end\n", back, err);
+    };
+    std::string preset = "preset\tprov\t0\tloc\t1\tkey\tName\tLoc\tpath\tpack\t0\t1\t2\tdesc\n";
+    REQUIRE(parses(preset));
+    REQUIRE(back.presets.size() == 1);
+    CHECK(back.pluginId == "p");
+    CHECK(back.scannedAt == 5);
+    CHECK(back.presets[0].modified == 2);
+
+    // a tab too many or too few
+    CHECK_FALSE(parses("preset\tprov\t0\tloc\t1\tkey\tName\tLoc\tpath\tpack\t0\t1\t2\tdesc\t\n"));
+    CHECK_FALSE(parses("preset\tprov\t0\tloc\t1\tkey\tName\tLoc\tpath\tpack\t0\t1\t2\n"));
+    CHECK_FALSE(parses("\t\t\n"));
+    CHECK_FALSE(parses("\tplugin\tp\t1.0\t5\n"));
+    // an escaped tab is part of a field
+    REQUIRE(parses("error\ta\\tb\n"));
+    CHECK(back.errors == std::vector<std::string>{"a\tb"});
+    // per preset lines need a preset before them
+    CHECK_FALSE(parses("creator\tme\n"));
+    REQUIRE(parses(preset + "creator\tme\n"));
+    CHECK(back.presets[0].creators == std::vector<std::string>{"me"});
+    // blank lines are skipped
+    CHECK(parses("\n\n" + preset + "\n"));
+
+    for (std::string n : {"", "x", "1x", "1.5", "0x10", "-1", "+1", " 1", "18446744073709551616"}) {
+        CAPTURE(n);
+        CHECK_FALSE(presets::parse("deh-presets 2\nplugin\tp\t1.0\t" + n + "\nend\n", back, err));
+        CHECK_FALSE(parses("counts\t" + n + "\t0\t0\t0\n"));
+        CHECK_FALSE(parses("location\tprov\tname\t" + n + "\t0\tpath\n"));
+        CHECK_FALSE(parses("soundpack\tp\ti\tn\td\tv\th\t0\t" + n + "\n"));
+        CHECK_FALSE(
+            parses("preset\tprov\t0\tloc\t1\tkey\tName\tLoc\tpath\tpack\t0\t1\t" + n + "\tdesc\n"));
+    }
+    // a count past 32 bits
+    CHECK_FALSE(parses("counts\t4294967296\t0\t0\t0\n"));
+    CHECK(err == "line 3: bad counts");
+    CHECK(parses("counts\t4294967295\t0\t0\t0\n"));
+    CHECK(parses("soundpack\tp\ti\tn\td\tv\th\t0\t18446744073709551615\n"));
+}
+
+TEST_CASE("a dangling symlink in a preset folder skips only itself")
+{
+    TempDir t;
+    gFake = {};
+    gFake.dir = t.path.string();
+    fs::create_symlink(t.path / "nowhere.tst", t.path / "a_dangling.tst");
+    write(t.path / "b.tst", "Bass");
+    write(t.path / "c.tst", "Pad");
+    write(t.path / "Sub" / "d.tst", "Lead");
+    fs::create_symlink(t.path / "nowhere", t.path / "Sub" / "c_dangling");
+    auto ix = presets::scan(&kFactory, "test.plugin", "1.0");
+    CHECK(named(ix, "b"));
+    CHECK(named(ix, "c"));
+    CHECK(named(ix, "d"));
+    // the built in preset, and only the bad location as an error
+    CHECK(ix.presets.size() == 4);
+    CHECK(ix.errors.size() == 1);
+}
+
+TEST_CASE("a failed cache save leaves no temporary file")
+{
+    TempDir t;
+    presets::Index ix;
+    ix.pluginId = "test.plugin";
+    auto dir = (t.path / "cache").string();
+    auto file = presets::cacheFile(dir, ix.pluginId);
+    // a non-empty folder where the cache goes, so the rename fails
+    write(fs::path(file) / "x", "");
+    std::string err;
+    CHECK_FALSE(presets::saveCache(dir, ix, err));
+    CHECK_FALSE(err.empty());
+    CHECK_FALSE(fs::exists(file + ".tmp"));
 }
 
 TEST_CASE("preset tree groups by path and by category")
@@ -439,13 +558,23 @@ TEST_CASE("preset browser layout scrolls a long list")
     REQUIRE_FALSE(top.empty());
     CHECK(top.y == scrollTrack().y);
     CHECK(bottom.bottom() == scrollTrack().bottom());
-    CHECK(rowAt(body.y, 0, many) == 0);
-    CHECK(rowAt(body.y + kRowHeight * 3 + 1, 0, many) == 3);
-    CHECK(rowAt(body.y, kRowHeight * 10, many) == 10);
-    CHECK(rowAt(body.y - 1, 0, many) == -1);
-    CHECK(rowAt(body.y + 5 * kRowHeight, 0, 2) == -1);
+    int x = body.x + 4;
+    CHECK(rowAt(x, body.y, 0, many) == 0);
+    CHECK(rowAt(x, body.y + kRowHeight * 3 + 1, 0, many) == 3);
+    CHECK(rowAt(x, body.y, kRowHeight * 10, many) == 10);
+    CHECK(rowAt(x, body.y - 1, 0, many) == -1);
+    CHECK(rowAt(x, body.y + 5 * kRowHeight, 0, 2) == -1);
     // the panels sit side by side inside the window
     CHECK(list().right() < info().x);
     CHECK(info().right() <= kWidth);
     CHECK(loadButton().bottom() < info().bottom());
+}
+
+TEST_CASE("preset list hit testing ignores the info panel beside it")
+{
+    using namespace preset_layout;
+    auto body = listBody();
+    CHECK(rowAt(body.x + 4, body.y + 1, 0, 50) == 0);
+    CHECK(rowAt(info().x + 4, body.y + 1, 0, 50) == -1);
+    CHECK(rowAt(body.right() + 1, body.y + kRowHeight + 1, 0, 50) == -1);
 }

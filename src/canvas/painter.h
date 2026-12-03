@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_CANVAS_PAINTER_H
 #define DEH_CANVAS_PAINTER_H
 
@@ -5,6 +19,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace deh
 {
@@ -26,8 +41,7 @@ struct RectF
     RectF shifted(double dx, double dy) const { return {x + dx, y + dy, w, h}; }
 };
 
-// anti-aliased drawing in logical units onto a canvas of logical size times scale;
-// main thread only, for the glyph cache
+// anti-aliased drawing in logical units on a canvas scale times larger; main thread (glyph cache)
 class Painter
 {
   public:
@@ -75,6 +89,9 @@ class Painter
     double capHeight(double size) const;
     // cut at whole utf-8 characters to fit width, ending in an ellipsis
     std::string fitted(std::string_view s, double width, double size) const;
+    // breaks after spaces and slashes, and inside a word too long for a line
+    std::vector<std::string> wrap(std::string_view text, double width, double size,
+                                  size_t maxLines) const;
 
     // the device pixels a logical rect covers, rounded outwards
     Rect toDevice(const RectF &r) const;

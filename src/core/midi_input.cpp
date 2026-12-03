@@ -1,20 +1,25 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "midi_input.h"
+#include "util.h"
 
 #include <algorithm>
 #include <cctype>
 
 namespace deh
 {
-
-namespace
-{
-std::string lower(std::string s)
-{
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return (char)std::tolower(c); });
-    return s;
-}
-} // namespace
 
 MidiSelection MidiSelection::parse(const std::string &s)
 {

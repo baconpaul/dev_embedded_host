@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "app/handheld_view.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -12,7 +26,7 @@ namespace
 {
 int indexOf(const HandheldModel &m, clap_id id)
 {
-    return m.device.elementIndex(id);
+    return m.device->elementIndex(id);
 }
 
 Rect rectOf(const HandheldLayout &l, const HandheldModel &m, clap_id id)
@@ -32,15 +46,15 @@ double share(const Canvas &c, const Rect &r, Color col)
 
 struct Rendered
 {
-    HandheldModel m;
+    embedded::Device d{embedded::makeHandheld()};
+    HandheldModel m{d};
     HandheldLayout l;
     Canvas c;
 
     Rendered()
     {
-        m.reset();
         m.pluginName = "Test";
-        l = handheldLayout(m.device);
+        l = handheldLayout(d);
         c.resize(l.width, l.height);
     }
     void render() { renderHandheld(c, m, l); }
@@ -164,8 +178,8 @@ TEST_CASE("handheld keys follow D8")
         CHECK(k.dy == r.dy);
     }
     auto footer = handheldFooter();
-    for (auto *s : {"arrows", "X Z S A", "Return START", "R-Shift SELECT", "Esc MENU", "Q W",
-                    "F5", "T F G H", "I J K L", "1 2"})
+    for (auto *s : {"arrows", "X Z S A", "Return START", "R-Shift SELECT", "Esc MENU", "Q W", "F5",
+                    "T F G H", "I J K L", "1 2"})
         CHECK(footer.find(s) != std::string::npos);
 }
 
@@ -194,9 +208,9 @@ TEST_CASE("handheld render: a stick's cap follows its axes")
 
 TEST_CASE("handheld render: at scale 2 the screen keeps its blocks and the case is smooth")
 {
-    HandheldModel m;
-    m.reset();
-    auto l = handheldLayout(m.device);
+    auto d = embedded::makeHandheld();
+    HandheldModel m(d);
+    auto l = handheldLayout(d);
     std::vector<uint32_t> frame(640 * 480);
     for (uint32_t y = 0; y < 480; ++y)
         for (uint32_t x = 0; x < 640; ++x)

@@ -1,10 +1,24 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_APP_PRESET_BROWSER_VIEW_H
 #define DEH_APP_PRESET_BROWSER_VIEW_H
 
+#include "canvas_view.h"
 #include "preset_tree.h"
 
 #include "canvas/canvas.h"
-#include "core/platform.h"
 #include "core/plugin_instance.h"
 #include "core/presets.h"
 
@@ -67,8 +81,8 @@ Rect scrollThumb(int rows, double scroll);
 Rect info();
 Rect loadButton();
 double maxScroll(int rows);
-// the row under y, or -1
-int rowAt(int y, double scroll, int rows);
+// the row under the point, or -1 outside the list's rows
+int rowAt(int x, int y, double scroll, int rows);
 } // namespace preset_layout
 
 enum PresetRegion : uint32_t
@@ -86,7 +100,7 @@ void renderPresetBrowser(Canvas &c, const PresetBrowserModel &m, double scale = 
 std::string presetAge(uint64_t then, uint64_t now);
 
 // the bundle's presets in a host-drawn window, scanned in the background and cached
-class PresetBrowserView : public CanvasWindowListener, public PluginInstance::Observer
+class PresetBrowserView : public CanvasView, public PluginInstance::Observer
 {
   public:
     PresetBrowserView(Platform &platform, PluginInstance &instance,
@@ -97,12 +111,11 @@ class PresetBrowserView : public CanvasWindowListener, public PluginInstance::Ob
     bool open(std::string &err);
     // cancels a scan and waits for it; safe to call twice
     void close();
-    void hide();
+    void hide() override;
 
     PresetBrowserModel model() const;
     bool hasFactory() const { return factory_ != nullptr; }
     bool hasIndex() const { return hasIndex_; }
-    bool fromCache() const { return fromCache_; }
     bool scanning() const { return scanThread_.joinable(); }
     const presets::Index &index() const { return index_; }
 
@@ -116,7 +129,6 @@ class PresetBrowserView : public CanvasWindowListener, public PluginInstance::Ob
     void onMouseUp(int x, int y, MouseButton button, uint32_t mods) override;
     void onMouseMove(int x, int y, uint32_t mods) override;
     void onWheel(int x, int y, double dy, uint32_t mods) override;
-    void onCloseRequested() override;
 
     void presetLoaded(uint32_t kind, const std::string &location,
                       const std::string &loadKey) override;
@@ -132,12 +144,8 @@ class PresetBrowserView : public CanvasWindowListener, public PluginInstance::Ob
     int findPreset(uint32_t kind, const std::string &location, const std::string &loadKey) const;
     void invalidate(uint32_t regions);
 
-    Platform &platform_;
-    PluginInstance &instance_;
     const clap_preset_discovery_factory_t *factory_;
     std::string cacheDir_;
-    std::function<void()> onClosed_;
-    std::unique_ptr<CanvasWindow> window_;
     bool observing_{false};
 
     presets::Index index_;
@@ -164,9 +172,6 @@ class PresetBrowserView : public CanvasWindowListener, public PluginInstance::Ob
     double dragStartScroll_{0};
 
     uint32_t dirty_{kPresetAll};
-    double paintedScale_{0};
-    int paintedWidth_{0};
-    int paintedHeight_{0};
 };
 
 } // namespace deh

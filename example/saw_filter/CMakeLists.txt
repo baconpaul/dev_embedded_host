@@ -3,10 +3,12 @@ add_library(saw-filter-core STATIC
     dsp.cpp
     embedded.cpp
     gui.cpp
+    param_sync.cpp
     params.cpp
     plugin.cpp
     render.cpp)
 target_include_directories(saw-filter-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(saw-filter-core PRIVATE SAW_FILTER_VERSION="${PROJECT_VERSION}")
 target_link_libraries(saw-filter-core PUBLIC deh-clap-headers deh-canvas PRIVATE deh-warnings)
 set_target_properties(saw-filter-core PROPERTIES
     POSITION_INDEPENDENT_CODE ON
@@ -43,5 +45,10 @@ if(APPLE)
         MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in)
 else()
     set_target_properties(saw_filter PROPERTIES PREFIX "" SUFFIX ".clap")
-    target_link_options(saw_filter PRIVATE -Wl,--no-undefined)
+    # the static libraries' symbols stay inside, so only clap_entry is exported
+    target_link_options(saw_filter PRIVATE -Wl,--exclude-libs,ALL)
+    # clang's sanitizer runtimes live in the executable, so a module leaves them undefined
+    if(NOT DEH_SANITIZE)
+        target_link_options(saw_filter PRIVATE -Wl,--no-undefined)
+    endif()
 endif()

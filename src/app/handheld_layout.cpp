@@ -1,0 +1,254 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
+#include "handheld_layout.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace deh
+{
+
+namespace
+{
+using Element = clap_embedded_hardware_element_info_t;
+namespace ids = embedded::ids;
+
+constexpr int kMargin = 16;
+constexpr int kStripGap = 6;
+constexpr int kFooterLines = 3;
+// the top panel is seen at a slant, so drawn squashed
+constexpr double kTopFactor = 0.3;
+
+bool isGraphicDisplay(const embedded::Device &d, size_t index)
+{
+    auto *dd = d.display(index);
+    return dd && dd->display_kind == CLAP_EMBEDDED_HARDWARE_DISPLAY_GRAPHIC;
+}
+
+int centreX(const Rect &r)
+{
+    return r.x + r.w / 2;
+}
+
+int centreY(const Rect &r)
+{
+    return r.y + r.h / 2;
+}
+} // namespace
+
+bool handheldIsRound(const Element &e)
+{
+    return e.shape == CLAP_EMBEDDED_HARDWARE_SHAPE_ROUND;
+}
+
+HandheldLayout handheldLayout(const embedded::Device &d)
+{
+    HandheldLayout l;
+    l.elements.assign(d.elements.size(), Rect{});
+
+    const Element *screen = nullptr;
+    for (size_t i = 0; i < d.elements.size(); ++i) {
+        auto &e = d.elements[i];
+        if (isGraphicDisplay(d, i) &&
+            (!screen || (e.role == CLAP_EMBEDDED_HARDWARE_OUTPUT_SCREEN &&
+                         screen->role != CLAP_EMBEDDED_HARDWARE_OUTPUT_SCREEN))) {
+            screen = &e;
+            l.screenIndex = (int)i;
+        }
+    }
+    const clap_embedded_hardware_panel_info_t *main = nullptr, *top = nullptr;
+    for (auto &p : d.panels) {
+        if (screen ? p.id == screen->panel_id
+                   : (!main && p.face == CLAP_EMBEDDED_HARDWARE_FACE_FRONT))
+            main = &p;
+        if (!top && p.face == CLAP_EMBEDDED_HARDWARE_FACE_TOP)
+            top = &p;
+    }
+    double W = main ? main->width_mm : 150, H = main ? main->height_mm : 75;
+
+    int sw = 0, sh = 0;
+    if (screen) {
+        auto *dd = d.display((size_t)l.screenIndex);
+        sw = (int)dd->width;
+        sh = (int)dd->height;
+        if (screen->width_mm > 0)
+            l.scale = sw / screen->width_mm;
+    }
+    double k = l.scale;
+    auto px = [k](double mm) { return (int)std::lround(mm * k); };
+    int caseW = px(W), caseH = px(H);
+    int stripH = top ? px(top->height_mm * kTopFactor) : 0;
+
+    int caseY = kMargin + (top ? stripH + kStripGap : 0);
+    l.caseRect = {kMargin, caseY, caseW, caseH};
+    if (top)
+        l.topStrip = {kMargin, kMargin, caseW, stripH};
+    if (screen)
+        l.screen = {kMargin + (int)std::lround(screen->x_mm * k - sw / 2.0),
+                    caseY + (int)std::lround(screen->y_mm * k - sh / 2.0), sw, sh};
+    // clear of the case's shadow, which shakes with it
+    l.footer = {kMargin, l.caseRect.bottom() + 24, caseW, kFooterLines * kHandheldFooterLine};
+    l.width = caseW + 2 * kMargin;
+    l.height = l.footer.bottom() + 10;
+
+    for (size_t i = 0; i < d.elements.size(); ++i) {
+        auto &e = d.elements[i];
+        if ((int)i == l.screenIndex) {
+            l.elements[i] = l.screen;
+            continue;
+        }
+        if (e.flags & CLAP_EMBEDDED_HARDWARE_FLAG_NO_GEOMETRY)
+            continue;
+        int w = std::max(2, px(e.width_mm)), h = std::max(2, px(e.height_mm));
+        double cx, cy;
+        if (main && e.panel_id == main->id) {
+            cx = l.caseRect.x + e.x_mm * k;
+            cy = l.caseRect.y + e.y_mm * k;
+        } else if (top && e.panel_id == top->id) {
+            double x = top->width_mm > 0 ? e.x_mm * W / top->width_mm : e.x_mm;
+            cx = l.caseRect.x + x * k;
+            cy = l.topStrip.y + e.y_mm * k * kTopFactor;
+            h = std::max(2, px(e.height_mm * kTopFactor));
+        } else {
+            continue;
+        }
+        l.elements[i] = {(int)std::lround(cx - w / 2.0), (int)std::lround(cy - h / 2.0), w, h};
+    }
+    return l;
+}
+
+int HandheldLayout::elementAt(const embedded::Device &d, int x, int y) const
+{
+    int best = -1;
+    long bestArea = 0;
+    for (size_t i = 0; i < elements.size() && i < d.elements.size(); ++i) {
+        auto &r = elements[i];
+        if (r.empty() || !r.contains(x, y))
+            continue;
+        auto &e = d.elements[i];
+        if (handheldIsRound(e)) {
+            double rx = r.w / 2.0, ry = r.h / 2.0;
+            double nx = (x + 0.5 - (r.x + rx)) / rx, ny = (y + 0.5 - (r.y + ry)) / ry;
+            if (nx * nx + ny * ny > 1.0)
+                continue;
+        }
+        long area = (long)r.w * r.h;
+        if (best < 0 || area < bestArea) {
+            best = (int)i;
+            bestArea = area;
+        }
+    }
+    // a part answers for its parent, as the hand meets the knob, not the switch in it
+    while (best >= 0 && d.elements[(size_t)best].parent_id != CLAP_INVALID_ID) {
+        int p = d.elementIndex(d.elements[(size_t)best].parent_id);
+        if (p < 0)
+            break;
+        best = p;
+    }
+    return best;
+}
+
+Rect HandheldLayout::menuItem(int index) const
+{
+    int w = 300, h = 34, gap = 6;
+    int total = kHandheldMenuItems * h + (kHandheldMenuItems - 1) * gap;
+    int top = centreY(screen) - total / 2 + 10;
+    return {centreX(screen) - w / 2, top + index * (h + gap), w, h};
+}
+
+const char *handheldMenuLabel(int index, bool suspended)
+{
+    switch (index) {
+    case 0:
+        return "Resume";
+    case 1:
+        return suspended ? "Wake device" : "Suspend device";
+    case 2:
+        return "Quit plugin";
+    default:
+        return "";
+    }
+}
+
+std::string handheldFooter()
+{
+    return "arrows d-pad   X Z S A: A B X Y   Return START   R-Shift SELECT   Esc MENU   "
+           "Q W: L1 R1   1 2: L2 R2   F5 suspend/wake\n"
+           "T F G H left stick, V clicks it   I J K L right stick, M clicks it\n"
+           "mouse: click buttons, drag a stick, right-click clicks a stick";
+}
+
+HandheldKey handheldKeyBinding(KeyCode k)
+{
+    using A = HandheldKey;
+    switch (k) {
+    case KeyCode::Up:
+        return {A::Button, ids::kDpadUp};
+    case KeyCode::Down:
+        return {A::Button, ids::kDpadDown};
+    case KeyCode::Left:
+        return {A::Button, ids::kDpadLeft};
+    case KeyCode::Right:
+        return {A::Button, ids::kDpadRight};
+    case KeyCode::X:
+        return {A::Button, ids::kFaceEast};
+    case KeyCode::Z:
+        return {A::Button, ids::kFaceSouth};
+    case KeyCode::S:
+        return {A::Button, ids::kFaceNorth};
+    case KeyCode::A:
+        return {A::Button, ids::kFaceWest};
+    case KeyCode::Return:
+        return {A::Button, ids::kStart};
+    case KeyCode::RightShift:
+        return {A::Button, ids::kSelect};
+    case KeyCode::Escape:
+        return {A::Button, ids::kMenu};
+    case KeyCode::Q:
+        return {A::Button, ids::kL1};
+    case KeyCode::W:
+        return {A::Button, ids::kR1};
+    case KeyCode::Digit1:
+        return {A::Button, ids::kL2};
+    case KeyCode::Digit2:
+        return {A::Button, ids::kR2};
+    case KeyCode::T:
+        return {A::Stick, ids::kStickL, 0, 1};
+    case KeyCode::G:
+        return {A::Stick, ids::kStickL, 0, -1};
+    case KeyCode::F:
+        return {A::Stick, ids::kStickL, -1, 0};
+    case KeyCode::H:
+        return {A::Stick, ids::kStickL, 1, 0};
+    case KeyCode::V:
+        return {A::Button, ids::kStickLClick};
+    case KeyCode::I:
+        return {A::Stick, ids::kStickR, 0, 1};
+    case KeyCode::K:
+        return {A::Stick, ids::kStickR, 0, -1};
+    case KeyCode::J:
+        return {A::Stick, ids::kStickR, -1, 0};
+    case KeyCode::L:
+        return {A::Stick, ids::kStickR, 1, 0};
+    case KeyCode::M:
+        return {A::Button, ids::kStickRClick};
+    case KeyCode::F5:
+        return {A::ToggleSuspend};
+    default:
+        return {};
+    }
+}
+
+} // namespace deh

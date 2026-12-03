@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "gui.h"
 
 #include "saw_filter.h"
@@ -15,7 +29,30 @@ constexpr double kWheelStep = 0.02;
 
 SawFilter *self(const clap_plugin_t *p)
 {
-    return static_cast<SawFilter *>(p->plugin_data);
+    return SawFilter::from(p);
+}
+
+Gui *guiOf(const clap_plugin_t *p)
+{
+    return self(p)->gui();
+}
+
+bool preferredApi(const char **api, bool *floating)
+{
+    if (!viewApi() || !api || !floating)
+        return false;
+    *api = viewApi();
+    *floating = false;
+    return true;
+}
+
+bool fixedSize(uint32_t *w, uint32_t *h)
+{
+    if (!w || !h)
+        return false;
+    *w = kGuiWidth;
+    *h = kGuiHeight;
+    return true;
 }
 
 bool apiSupported(const char *api, bool floating)
@@ -42,7 +79,7 @@ void Gui::tick()
 {
     plugin.drainToMain();
     GuiState s;
-    s.values = plugin.mainValues;
+    s.values = plugin.values();
     s.active = drag_;
     s.level = plugin.level();
     if (!dirty_ && sameState(s, painted_))
@@ -74,7 +111,7 @@ void Gui::mouseDown(int x, int y, bool doubleClick)
     }
     drag_ = k;
     dragStartY_ = y;
-    dragStartNorm_ = toNormalised(k, plugin.mainValues[(size_t)k]);
+    dragStartNorm_ = toNormalised(k, plugin.values()[(size_t)k]);
     plugin.beginEdit(k);
     markDirty();
     tick();
@@ -104,9 +141,22 @@ void Gui::wheel(int x, int y, double notches)
     int k = knobAt(x, y);
     if (k < 0 || drag_ >= 0 || notches == 0)
         return;
-    double n = toNormalised(k, plugin.mainValues[(size_t)k]) + notches * kWheelStep;
+    double n = toNormalised(k, plugin.values()[(size_t)k]) + notches * kWheelStep;
     plugin.editOnce(k, fromNormalised(k, n));
     tick();
+}
+
+bool Gui::attach(const clap_window_t *window)
+{
+    if (!window || view)
+        return false;
+    auto v = makeView(*this);
+    if (!v || !v->attach(window))
+        return false;
+    view = std::move(v);
+    markDirty();
+    tick();
+    return true;
 }
 
 const clap_plugin_gui_t kGuiExtension = {
@@ -114,71 +164,38 @@ const clap_plugin_gui_t kGuiExtension = {
         return apiSupported(api, floating);
     },
     [](const clap_plugin_t *, const char **api, bool *floating) {
-        if (!viewApi() || !api || !floating)
-            return false;
-        *api = viewApi();
-        *floating = false;
-        return true;
+        return preferredApi(api, floating);
     },
     [](const clap_plugin_t *p, const char *api, bool floating) {
-        auto *s = self(p);
-        if (!apiSupported(api, floating) || s->gui)
-            return false;
-        s->gui = std::make_unique<Gui>(*s);
-        return true;
+        return apiSupported(api, floating) && self(p)->createGui();
     },
-    [](const clap_plugin_t *p) { self(p)->gui.reset(); },
+    [](const clap_plugin_t *p) { self(p)->destroyGui(); },
     [](const clap_plugin_t *, double) { return false; },
-    [](const clap_plugin_t *, uint32_t *w, uint32_t *h) {
-        if (!w || !h)
-            return false;
-        *w = kGuiWidth;
-        *h = kGuiHeight;
-        return true;
-    },
+    [](const clap_plugin_t *, uint32_t *w, uint32_t *h) { return fixedSize(w, h); },
     [](const clap_plugin_t *) { return false; },
     [](const clap_plugin_t *, clap_gui_resize_hints_t *) { return false; },
     [](const clap_plugin_t *, uint32_t *, uint32_t *) { return false; },
     [](const clap_plugin_t *, uint32_t w, uint32_t h) {
         return w == (uint32_t)kGuiWidth && h == (uint32_t)kGuiHeight;
     },
-    [](const clap_plugin_t *p, const clap_window_t *window) {
-        auto *s = self(p);
-        if (!s->gui || !window || s->gui->view)
-            return false;
-        auto view = makeView(*s->gui);
-        if (!view || !view->attach(window))
-            return false;
-        s->gui->view = std::move(view);
-        s->gui->markDirty();
-        s->gui->tick();
-        return true;
-    },
+    [](const clap_plugin_t *p, const clap_window_t *w) { return guiOf(p) && guiOf(p)->attach(w); },
     [](const clap_plugin_t *, const clap_window_t *) { return false; },
     [](const clap_plugin_t *, const char *) {},
-    [](const clap_plugin_t *p) {
-        auto *s = self(p);
-        return s->gui && s->gui->view && s->gui->view->show();
-    },
-    [](const clap_plugin_t *p) {
-        auto *s = self(p);
-        return s->gui && s->gui->view && s->gui->view->hide();
-    },
+    [](const clap_plugin_t *p) { return guiOf(p) && guiOf(p)->show(); },
+    [](const clap_plugin_t *p) { return guiOf(p) && guiOf(p)->hide(); },
 };
 
 const clap_plugin_timer_support_t kTimerExtension = {
     [](const clap_plugin_t *p, clap_id id) {
-        auto *s = self(p);
-        if (s->gui && s->gui->view)
-            s->gui->view->onTimer(id);
+        if (auto *g = guiOf(p))
+            g->onTimer(id);
     },
 };
 
 const clap_plugin_posix_fd_support_t kFdExtension = {
     [](const clap_plugin_t *p, int fd, clap_posix_fd_flags_t flags) {
-        auto *s = self(p);
-        if (s->gui && s->gui->view)
-            s->gui->view->onFd(fd, flags);
+        if (auto *g = guiOf(p))
+            g->onFd(fd, flags);
     },
 };
 

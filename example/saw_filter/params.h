@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef SAW_FILTER_PARAMS_H
 #define SAW_FILTER_PARAMS_H
 
@@ -58,8 +72,10 @@ bool parseValue(clap_id id, const char *text, double &v);
 
 // "SAWF", version, count, then (id, value) pairs, little endian
 std::vector<uint8_t> saveState(const Values &v);
-// missing params keep their defaults, unknown ids are skipped; false for a foreign stream
+// false for a foreign, truncated or newer stream; missing params keep their defaults
 bool loadState(const uint8_t *data, size_t size, Values &v);
+// far beyond any state we write, so a longer stream is not ours
+inline constexpr size_t kMaxStateBytes = 65536;
 
 } // namespace sawfilter
 

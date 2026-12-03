@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "audio_backend.h"
 
 #include <atomic>
@@ -67,6 +81,10 @@ class NullAudioBackend : public AudioBackend
         while (running_) {
             render_(block);
             next += period;
+            // after a stall, carry on from now rather than rendering every missed block at once
+            auto now = std::chrono::steady_clock::now();
+            if (now - next > 4 * period)
+                next = now;
             std::this_thread::sleep_until(next);
         }
     }

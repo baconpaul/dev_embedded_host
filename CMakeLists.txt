@@ -22,6 +22,27 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Debug CACHE STRING "build type" FORCE)
 endif()
 
+set(DEH_SANITIZE "" CACHE STRING
+    "sanitizers for every target: address, thread, undefined, or a comma list of them")
+if(DEH_SANITIZE)
+    string(REPLACE "," ";" deh_sanitizers "${DEH_SANITIZE}")
+    foreach(s IN LISTS deh_sanitizers)
+        if(NOT s MATCHES "^(address|thread|undefined)$")
+            message(FATAL_ERROR "DEH_SANITIZE: unknown sanitizer '${s}'")
+        endif()
+    endforeach()
+    if("address" IN_LIST deh_sanitizers AND "thread" IN_LIST deh_sanitizers)
+        message(FATAL_ERROR "DEH_SANITIZE: address and thread cannot be combined")
+    endif()
+    # before any target, so the plugin, catch2 and every test are built the same way
+    add_compile_options(-fsanitize=${DEH_SANITIZE} -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=${DEH_SANITIZE})
+    # a finding fails the test rather than scrolling past
+    if("undefined" IN_LIST deh_sanitizers)
+        add_compile_options(-fno-sanitize-recover=undefined)
+    endif()
+endif()
+
 find_package(Threads REQUIRED)
 
 # clap, from its next branch for the embedded-hardware draft; headers only
@@ -38,7 +59,9 @@ endif()
 add_library(deh-canvas STATIC src/canvas/canvas.cpp)
 target_include_directories(deh-canvas PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(deh-canvas PRIVATE deh-warnings)
-set_target_properties(deh-canvas PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# hidden, so a plugin linking it exports only clap_entry
+set_target_properties(deh-canvas PROPERTIES POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
 # anti-aliased drawing and text for the host's own windows, with Inter embedded
 set(DEH_FONT_TTF ${CMAKE_CURRENT_SOURCE_DIR}/lib/fonts/inter/Inter-SemiBold.ttf)
@@ -63,7 +86,10 @@ target_compile_options(deh-painter PRIVATE $<$<CONFIG:Debug>:-O2>)
 # platform neutral host: loading, instance, queues, midi, loops, null audio
 add_library(deh-core STATIC
     src/core/embedded/device.cpp
+    src/core/embedded/embedded_displays.cpp
     src/core/embedded/embedded_host.cpp
+    src/core/embedded/embedded_host_functions.cpp
+    src/core/embedded/embedded_outputs.cpp
     src/core/event_list.cpp
     src/core/keys.cpp
     src/core/midi.cpp
@@ -92,13 +118,17 @@ target_link_libraries(deh-keymaps PUBLIC deh-core PRIVATE deh-warnings)
 # the portable app: options, reports, views and the run loop glue
 add_library(deh-app STATIC
     src/app/app.cpp
+    src/app/canvas_view.cpp
     src/app/clap_gui_view.cpp
+    src/app/handheld_layout.cpp
+    src/app/handheld_render.cpp
     src/app/handheld_view.cpp
     src/app/options.cpp
     src/app/preset_browser_view.cpp
     src/app/preset_tree.cpp
     src/app/remote_controls_view.cpp
     src/app/report.cpp
+    src/app/text.cpp
     src/app/validate.cpp)
 target_link_libraries(deh-app PUBLIC deh-core deh-painter PRIVATE deh-warnings)
 
@@ -131,6 +161,10 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/platform/x11/x11_platform.cpp)
     target_link_libraries(dev_embedded_host PRIVATE deh-app deh-keymaps deh-linux deh-warnings
         X11::X11)
+    if(X11_Xext_FOUND AND X11_XShm_INCLUDE_PATH)
+        target_link_libraries(dev_embedded_host PRIVATE X11::Xext)
+        target_compile_definitions(dev_embedded_host PRIVATE DEH_HAVE_XSHM=1)
+    endif()
     if(JACK_FOUND)
         target_sources(dev_embedded_host PRIVATE src/platform/linux/jack_backend.cpp)
         target_link_libraries(dev_embedded_host PRIVATE PkgConfig::JACK)
@@ -148,8 +182,9 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_subdirectory(example/saw_filter)
 endif()
 
-include(CTest)
+option(BUILD_TESTING "build the tests" ON)
 if(BUILD_TESTING)
+    enable_testing()
     add_subdirectory(lib/catch2 EXCLUDE_FROM_ALL)
     add_subdirectory(tests)
 endif()

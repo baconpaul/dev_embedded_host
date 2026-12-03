@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_CORE_PRESETS_H
 #define DEH_CORE_PRESETS_H
 
@@ -105,8 +119,7 @@ struct Progress
 // the bundle's factory, or null without one
 const clap_preset_discovery_factory_t *discoveryFactory(const clap_plugin_entry_t *entry);
 
-// every provider in turn on the calling thread; keeps presets for pluginId and those naming no
-// plugin
+// every provider on the calling thread; keeps presets for pluginId or for no named plugin
 Index scan(const clap_preset_discovery_factory_t *factory, const std::string &pluginId,
            const std::string &pluginVersion, Progress *progress = nullptr);
 

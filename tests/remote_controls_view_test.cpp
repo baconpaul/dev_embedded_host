@@ -1,7 +1,26 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "app/remote_controls_view.h"
+#include "core/poll_main_loop.h"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
 
 using namespace deh;
 using Catch::Approx;
@@ -280,4 +299,245 @@ TEST_CASE("remote wheel and arrow steps")
     CHECK(remoteNormalised(unit, 0.25) == Approx(0.25));
     CHECK(remoteNormalised(mode, 1) == Approx(0.25));
     CHECK(remoteNormalised(mode, 9) == Approx(1.0));
+}
+
+namespace
+{
+class HeadlessCanvasWindow : public CanvasWindow
+{
+  public:
+    void setTitle(const std::string &) override {}
+    void setContentSize(uint32_t, uint32_t) override {}
+    void contentSize(uint32_t &w, uint32_t &h) const override { w = h = 0; }
+    void show() override {}
+    void hide() override {}
+    void invalidate() override {}
+};
+
+class HeadlessPlatform : public Platform
+{
+  public:
+    MainLoop &loop() override { return loop_; }
+    const char *clapWindowApi() const override { return "none"; }
+    bool usesPhysicalPixels() const override { return false; }
+    std::unique_ptr<Window> createWindow(const WindowSpec &, WindowListener *) override
+    {
+        return nullptr;
+    }
+    std::unique_ptr<CanvasWindow> createCanvasWindow(const WindowSpec &,
+                                                     CanvasWindowListener *) override
+    {
+        return std::make_unique<HeadlessCanvasWindow>();
+    }
+    void setQuitHandler(std::function<void()>) override {}
+
+    PollMainLoop loop_;
+};
+
+// two params, the second read-only with a name that fills its array
+struct FakePlugin
+{
+    clap_plugin_t plugin{};
+    std::vector<double> flushed;
+    // sent for param 1 from the next process, when not negative
+    double emit{-1};
+};
+
+FakePlugin *&current()
+{
+    static FakePlugin *f = nullptr;
+    return f;
+}
+
+FakePlugin &self(const clap_plugin_t *p)
+{
+    return *static_cast<FakePlugin *>(p->plugin_data);
+}
+
+const clap_plugin_descriptor_t kDesc{
+    CLAP_VERSION_INIT, "test.views", "View Test", "Tester", "", "", "", "1.0", "", nullptr};
+
+const clap_plugin_params_t kParams{
+    [](const clap_plugin_t *) -> uint32_t { return 2; },
+    [](const clap_plugin_t *, uint32_t i, clap_param_info_t *info) {
+        *info = {};
+        info->id = i + 1;
+        info->max_value = 1;
+        if (i == 0) {
+            std::strcpy(info->name, "Level");
+        } else {
+            info->flags = CLAP_PARAM_IS_READONLY;
+            std::memset(info->name, 'M', sizeof(info->name));
+            std::strcpy(info->module, "spill");
+        }
+        return i < 2;
+    },
+    [](const clap_plugin_t *, clap_id, double *v) {
+        *v = 0.25;
+        return true;
+    },
+    [](const clap_plugin_t *, clap_id, double, char *, uint32_t) { return false; },
+    [](const clap_plugin_t *, clap_id, const char *, double *) { return false; },
+    [](const clap_plugin_t *p, const clap_input_events_t *in, const clap_output_events_t *) {
+        for (uint32_t i = 0; i < in->size(in); ++i)
+            if (auto *ev = in->get(in, i); ev->type == CLAP_EVENT_PARAM_VALUE)
+                self(p).flushed.push_back(
+                    reinterpret_cast<const clap_event_param_value_t *>(ev)->value);
+    }};
+
+const clap_plugin_factory_t kFactory{
+    [](const clap_plugin_factory_t *) -> uint32_t { return 1; },
+    [](const clap_plugin_factory_t *, uint32_t) { return &kDesc; },
+    [](const clap_plugin_factory_t *, const clap_host_t *, const char *) -> const clap_plugin_t * {
+        auto *f = current();
+        auto &p = f->plugin;
+        p.desc = &kDesc;
+        p.plugin_data = f;
+        p.init = [](const clap_plugin_t *) { return true; };
+        p.destroy = [](const clap_plugin_t *) {};
+        p.activate = [](const clap_plugin_t *, double, uint32_t, uint32_t) { return true; };
+        p.deactivate = [](const clap_plugin_t *) {};
+        p.start_processing = [](const clap_plugin_t *) { return true; };
+        p.stop_processing = [](const clap_plugin_t *) {};
+        p.reset = [](const clap_plugin_t *) {};
+        p.process = [](const clap_plugin_t *p, const clap_process_t *proc) -> clap_process_status {
+            auto &f = self(p);
+            if (f.emit >= 0) {
+                clap_event_param_value_t ev{};
+                ev.header.size = sizeof(ev);
+                ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+                ev.header.type = CLAP_EVENT_PARAM_VALUE;
+                ev.param_id = 1;
+                ev.note_id = -1;
+                ev.port_index = ev.channel = ev.key = -1;
+                ev.value = f.emit;
+                proc->out_events->try_push(proc->out_events, &ev.header);
+                f.emit = -1;
+            }
+            return CLAP_PROCESS_CONTINUE;
+        };
+        p.get_extension = [](const clap_plugin_t *, const char *id) -> const void * {
+            return std::strcmp(id, CLAP_EXT_PARAMS) ? nullptr : &kParams;
+        };
+        p.on_main_thread = [](const clap_plugin_t *) {};
+        return &p;
+    }};
+
+struct FakeRig
+{
+    HeadlessPlatform platform;
+    FakePlugin fake;
+    PluginInstance instance{platform.loop()};
+
+    FakeRig()
+    {
+        current() = &fake;
+        std::string err;
+        REQUIRE(instance.create(&kFactory, &kDesc, err));
+        current() = nullptr;
+    }
+    ~FakeRig() { instance.destroy(); }
+};
+} // namespace
+
+TEST_CASE("remote view leaves read-only params alone")
+{
+    FakeRig r;
+    RemoteControlsView view(r.platform, r.instance, {});
+    std::string err;
+    REQUIRE(view.open(err));
+    auto m = view.model();
+    REQUIRE(m.slots[1].present);
+    CHECK(m.slots[1].readOnly);
+    CHECK_FALSE(m.slots[0].readOnly);
+    // the name stops at the end of its array, not in the module after it
+    CHECK(m.slots[1].name == std::string(CLAP_NAME_SIZE, 'M'));
+
+    int x, y;
+    auto r1 = remote_layout::slot(1);
+    x = r1.x + r1.w / 2;
+    y = r1.y + r1.h / 2;
+    view.onMouseDown(x, y, MouseButton::Left, 0, 1);
+    view.onMouseMove(x, y - 80, 0);
+    view.onMouseUp(x, y - 80, MouseButton::Left, 0);
+    view.onMouseDown(x, y, MouseButton::Left, 0, 2);
+    view.onMouseUp(x, y, MouseButton::Left, 0);
+    view.onWheel(x, y, 3, 0);
+    view.onKey(KeyCode::Digit2, true, false, 0);
+    view.onKey(KeyCode::Up, true, false, 0);
+    r.instance.idle();
+    CHECK(r.fake.flushed.empty());
+    CHECK(view.model().slots[1].normalised == Approx(0.25));
+
+    view.onKey(KeyCode::Digit1, true, false, 0);
+    view.onKey(KeyCode::Up, true, false, 0);
+    r.instance.idle();
+    REQUIRE(r.fake.flushed.size() == 1);
+    CHECK(r.fake.flushed[0] == Approx(0.26));
+    view.close();
+}
+
+TEST_CASE("remote view keeps the old value when the plugin's queue is full")
+{
+    FakeRig r;
+    RemoteControlsView view(r.platform, r.instance, {});
+    std::string err;
+    REQUIRE(view.open(err));
+    int sent = 0;
+    while (sent < 4096 && r.instance.setParamValue(1, 0.5))
+        ++sent;
+    REQUIRE(sent < 4096);
+    REQUIRE(view.model().slots[0].normalised == Approx(0.5));
+    view.onKey(KeyCode::Digit1, true, false, 0);
+    view.onKey(KeyCode::Up, true, false, 0);
+    CHECK(view.model().slots[0].normalised == Approx(0.5));
+    view.close();
+}
+
+TEST_CASE("remote view dims a read-only slot")
+{
+    auto m = sample();
+    m.slots[0].normalised = 1.0;
+    auto lit = render(m);
+    m.slots[0].readOnly = true;
+    auto dim = render(m);
+    auto s = remote_layout::slot(0).inset(4);
+    int px, py;
+    Canvas::polar(s.x + s.w / 2, s.y + 50, 28, 225 + 270 - 10, px, py);
+    CHECK(saturated(lit.pixel(px, py)));
+    CHECK_FALSE(saturated(dim.pixel(px, py)));
+    bool whole = true;
+    auto before = sample();
+    auto after = before;
+    after.slots[0].readOnly = true;
+    CHECK(remoteSlotsToPaint(before, after, whole)[0]);
+}
+
+TEST_CASE("remote view hears a value the plugin sends from process")
+{
+    FakeRig r;
+    RemoteControlsView view(r.platform, r.instance, {});
+    std::string err;
+    REQUIRE(view.open(err));
+    REQUIRE(view.model().slots[0].normalised == Approx(0.25));
+    AudioConfig c;
+    c.sampleRate = 48000;
+    c.maxFrames = 64;
+    REQUIRE(r.instance.activate(c, err));
+    std::vector<float> left(64), right(64);
+    float *outs[2] = {left.data(), right.data()};
+    AudioBlock b;
+    b.outputs = outs;
+    b.outputChannels = 2;
+    b.frames = 64;
+    r.fake.emit = 0.75;
+    r.instance.process(b);
+    // the audio thread only queues it; the view hears on the main thread
+    CHECK(view.model().slots[0].normalised == Approx(0.25));
+    r.instance.idle();
+    CHECK(view.model().slots[0].normalised == Approx(0.75));
+    view.close();
+    r.instance.requestStopProcessing();
+    r.instance.process(b);
+    r.instance.deactivate();
 }

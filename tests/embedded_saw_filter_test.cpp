@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "core/embedded/embedded_host.h"
 #include "core/plugin_instance.h"
 #include "core/plugin_library.h"
@@ -15,7 +29,14 @@ using Catch::Approx;
 
 namespace
 {
-// the real saw filter bundle on the host core, process driven by hand
+constexpr uint64_t kBlockNs = 256ull * 1000000000ull / 48000;
+uint64_t fakeNs = 1000000000ull;
+uint64_t fakeClock()
+{
+    return fakeNs;
+}
+
+// the real saw filter bundle on the host core, process and time driven by hand
 struct SawFilter : PluginInstance::Observer
 {
     PollMainLoop loop;
@@ -30,6 +51,7 @@ struct SawFilter : PluginInstance::Observer
         library = PluginLibrary::open(DEH_SAW_FILTER_PATH, err);
         REQUIRE(library);
         instance = std::make_unique<PluginInstance>(loop);
+        instance->embedded().setClockForTest(&fakeClock);
         REQUIRE(instance->create(*library, library->find(""), err));
         instance->addObserver(this);
         AudioConfig c;
@@ -66,6 +88,7 @@ struct SawFilter : PluginInstance::Observer
     void step(int n = 1)
     {
         for (int i = 0; i < n; ++i) {
+            fakeNs += kBlockNs;
             process();
             instance->idle();
         }
@@ -99,7 +122,8 @@ TEST_CASE("saw filter on the host: opts in and routes as it says")
     CHECK(h.inputRouting(ids::kDpadDown, CLAP_EMBEDDED_HARDWARE_EVENT_BUTTON) ==
           CLAP_EMBEDDED_HARDWARE_ROUTE_MAIN_THREAD);
     CHECK(h.outputRouting(ids::kRumble, CLAP_EMBEDDED_HARDWARE_EVENT_RUMBLE) ==
-          CLAP_EMBEDDED_HARDWARE_ROUTE_PROCESS);
+          CLAP_EMBEDDED_HARDWARE_ROUTE_MAIN_THREAD);
+    CHECK(h.inputRouting(ids::kMenu, CLAP_EMBEDDED_HARDWARE_EVENT_BUTTON) == 0);
     CHECK(h.pluginOwns(ids::kStickRRing));
     CHECK(h.pluginOwns(ids::kStickLRing));
     CHECK_FALSE(h.pluginOwns(ids::kScreen));
@@ -184,6 +208,11 @@ TEST_CASE("saw filter on the host: START rumbles and the screen renders")
     s.host().press(ids::kStart, true);
     s.step(3);
     CHECK(s.host().rumbleIntensity(ids::kRumble) == Approx(0.6));
+    // it lasts 120 ms
+    fakeNs += 100000000ull;
+    CHECK(s.host().rumbleIntensity(ids::kRumble) == Approx(0.6));
+    fakeNs += 30000000ull;
+    CHECK(s.host().rumbleIntensity(ids::kRumble) == 0);
 
     s.host().tick();
     EmbeddedHost::DisplayView v;

@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_CANVAS_FONT_H
 #define DEH_CANVAS_FONT_H
 
@@ -38,13 +52,14 @@ class Font
     Font &operator=(const Font &) = delete;
 
     bool valid() const;
-    // px is the em size in device pixels
+    // px is the em size in device pixels; valid until the next glyph call
     const Glyph &glyph(uint32_t codepoint, int px);
     double kern(uint32_t a, uint32_t b, int px) const;
     Metrics metrics(int px) const;
     double width(std::string_view utf8, int px);
+    size_t cachedGlyphs() const;
 
-    // malformed bytes come out as U+FFFD
+    // U+FFFD for each maximal invalid subsequence
     static void decode(std::string_view utf8, std::vector<uint32_t> &out);
 
   private:

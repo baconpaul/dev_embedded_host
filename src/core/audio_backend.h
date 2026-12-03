@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_CORE_AUDIO_BACKEND_H
 #define DEH_CORE_AUDIO_BACKEND_H
 
@@ -42,6 +56,9 @@ struct AudioBlock
     uint32_t frames{0};
     const MidiEvent *midi{nullptr};
     uint32_t midiCount{0};
+    // queued midi with a host time lands at (hostTime - midiHostTime) * framesPerHostTick
+    uint64_t midiHostTime{0};
+    double framesPerHostTick{0};
 };
 
 class AudioBackend
@@ -64,6 +81,8 @@ class AudioBackend
     virtual bool configChanged(AudioConfig &actual) { return false; }
     // [main] polled; true once the device or server is gone for good
     virtual bool lost(std::string &why) { return false; }
+    // [main] polled; true when output moved to another device with the same config
+    virtual bool deviceChanged(std::string &device) { return false; }
 };
 
 // a real-time paced thread with no sound device

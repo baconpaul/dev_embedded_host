@@ -1,8 +1,21 @@
-#include "session.h"
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
 
-#include <chrono>
+#include "session.h"
+#include "util.h"
+
 #include <cstdio>
-#include <thread>
 
 namespace deh
 {
@@ -25,8 +38,14 @@ bool Session::load(const std::string &path, const std::string &pluginId, std::st
         err = pluginId.empty() ? "the bundle has no plugins" : "no plugin with id " + pluginId;
         return false;
     }
+    return load(library_->factory(), desc, err);
+}
+
+bool Session::load(const clap_plugin_factory_t *factory, const clap_plugin_descriptor_t *desc,
+                   std::string &err)
+{
     instance_ = std::make_unique<PluginInstance>(loop_, device_);
-    if (!instance_->create(*library_, desc, err)) {
+    if (!instance_->create(factory, desc, err)) {
         instance_.reset();
         return false;
     }
@@ -42,20 +61,30 @@ bool Session::load(const std::string &path, const std::string &pluginId, std::st
 bool Session::startAudio(std::unique_ptr<AudioBackend> backend, const AudioRequest &request,
                          std::string &err)
 {
+    startFailure_ = AudioStartFailure::Backend;
     if (!instance_ || !backend) {
         err = "nothing to start";
         return false;
     }
     audio_ = std::move(backend);
-    if (!audio_->open(request, audioConfig_, err))
+    if (!audio_->open(request, audioConfig_, err)) {
+        audio_.reset();
         return false;
-    if (!instance_->activate(audioConfig_, err))
+    }
+    if (!instance_->activate(audioConfig_, err)) {
+        startFailure_ = AudioStartFailure::Plugin;
+        audio_->close();
+        audio_.reset();
         return false;
+    }
     auto *inst = instance_.get();
     if (!audio_->start([inst](const AudioBlock &b) { inst->process(b); }, err)) {
         instance_->deactivate();
+        audio_->close();
+        audio_.reset();
         return false;
     }
+    startFailure_ = AudioStartFailure::None;
     audioRunning_ = true;
     instance_->setAudioRunning(true);
     return true;
@@ -85,13 +114,11 @@ void Session::stopProcessingAndAudio()
         return;
     // stop_processing belongs to the audio thread, so let the last callbacks make it
     instance_->requestStopProcessing();
-    auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-    while (!audioLost_ && !instance_->processingStopped() &&
-           std::chrono::steady_clock::now() < until)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    waitUntil([this] { return audioLost_ || instance_->processingStopped(); });
     audio_->stop();
     audioRunning_ = false;
     instance_->setAudioRunning(false);
+    // only now that no callback can run
     instance_->stopProcessingWithoutAudioThread();
 }
 
@@ -113,6 +140,12 @@ void Session::checkAudio()
         std::snprintf(msg, sizeof(msg), "audio is now %g Hz, max block %u", changed.sampleRate,
                       changed.maxFrames);
         restart(msg);
+        return;
+    }
+    std::string device;
+    if (audio_->deviceChanged(device)) {
+        audioConfig_.device = device;
+        std::fprintf(stderr, "[host] audio output is now %s\n", device.c_str());
     }
 }
 

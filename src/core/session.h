@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_CORE_SESSION_H
 #define DEH_CORE_SESSION_H
 
@@ -7,6 +21,7 @@
 #include "plugin_instance.h"
 #include "plugin_library.h"
 
+#include <cassert>
 #include <functional>
 #include <memory>
 #include <string>
@@ -14,6 +29,15 @@
 
 namespace deh
 {
+
+enum class AudioStartFailure
+{
+    None,
+    // the backend could not open or start; another backend may work
+    Backend,
+    // the plugin's own activate failed, so no backend will help
+    Plugin
+};
 
 // owns the loaded library, the one plugin instance and its audio and midi; main thread only
 class Session
@@ -26,12 +50,21 @@ class Session
     Session &operator=(const Session &) = delete;
 
     bool load(const std::string &path, const std::string &pluginId, std::string &err);
+    // from a factory in this process, for tests; library() stays null
+    bool load(const clap_plugin_factory_t *factory, const clap_plugin_descriptor_t *desc,
+              std::string &err);
     PluginLibrary *library() { return library_.get(); }
-    PluginInstance &plugin() { return *instance_; }
+    PluginInstance &plugin()
+    {
+        assert(instance_);
+        return *instance_;
+    }
 
     // opens the backend, activates at its real rate and block size, then starts it
     bool startAudio(std::unique_ptr<AudioBackend> backend, const AudioRequest &request,
                     std::string &err);
+    // why the last startAudio failed
+    AudioStartFailure audioStartFailure() const { return startFailure_; }
     const AudioConfig &audioConfig() const { return audioConfig_; }
     // valid after shutdown
     int64_t processedFrames() const { return processedFrames_; }
@@ -63,6 +96,7 @@ class Session
     MainLoop::TimerId idleTimer_{0};
     bool audioRunning_{false};
     bool audioLost_{false};
+    AudioStartFailure startFailure_{AudioStartFailure::None};
     std::function<void(const std::string &)> audioLostHandler_;
     int64_t processedFrames_{0};
 };

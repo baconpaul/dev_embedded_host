@@ -1,6 +1,21 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "app.h"
 
 #include <cstdio>
+#include <cstdlib>
 
 #if defined(__APPLE__)
 #include "platform/mac/mac_platform.h"
@@ -11,15 +26,36 @@
 #endif
 #endif
 
+namespace
+{
+// ctest's skip code: no display is the machine's limit, not the host's failure
+constexpr int kNoDisplay = 77;
+
+[[noreturn]] void noDisplay(const char *why)
+{
+    std::fprintf(stderr, "dev_embedded_host: %s, so no windows can open\n", why);
+    std::exit(kNoDisplay);
+}
+} // namespace
+
 int main(int argc, char **argv)
 {
     deh::NativeServices services;
 #if defined(__APPLE__)
-    services.makePlatform = deh::makeMacPlatform;
+    services.makePlatform = []() -> std::unique_ptr<deh::Platform> {
+        if (!deh::macWindowServerAvailable())
+            noDisplay("no window server in this session");
+        return deh::makeMacPlatform();
+    };
     services.makeAudio = deh::makeCoreAudioBackend;
     services.makeMidi = deh::makeCoreMidiInput;
 #elif defined(__linux__)
-    services.makePlatform = deh::makeX11Platform;
+    services.makePlatform = []() -> std::unique_ptr<deh::Platform> {
+        auto p = deh::makeX11Platform();
+        if (!p)
+            noDisplay("no X display");
+        return p;
+    };
 #if DEH_HAVE_JACK
     services.makeAudio = deh::makeJackBackend;
 #else

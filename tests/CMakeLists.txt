@@ -1,3 +1,5 @@
+include(${PROJECT_SOURCE_DIR}/lib/catch2/extras/Catch.cmake)
+
 # the draft header must stay clean C as well as C++
 add_library(deh-header-c-check OBJECT header_check.c)
 set_target_properties(deh-header-c-check PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
@@ -7,7 +9,9 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 add_executable(deh_tests
+    byte_queue_test.cpp
     canvas_test.cpp
+    clap_gui_view_test.cpp
     embedded_device_test.cpp
     embedded_host_test.cpp
     header_test.cpp
@@ -16,6 +20,7 @@ add_executable(deh_tests
     key_maps_test.cpp
     midi_test.cpp
     options_test.cpp
+    plugin_instance_test.cpp
     presets_test.cpp
     poll_main_loop_test.cpp
     remote_controls_view_test.cpp
@@ -33,13 +38,18 @@ endif()
 if(TARGET saw-filter-core)
     target_sources(deh_tests PRIVATE saw_filter_test.cpp saw_filter_embedded_test.cpp)
     target_link_libraries(deh_tests PRIVATE saw-filter-core)
-else()
-    target_link_libraries(deh_tests PRIVATE deh-canvas)
 endif()
 
-add_test(NAME unit COMMAND deh_tests)
+# listed when ctest runs, so the build never runs a test binary
+catch_discover_tests(deh_tests
+    TEST_PREFIX "unit: "
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES TIMEOUT 120)
 
-# runs the host on the example plugin from the build tree
+# the host exits 77 when it has no display, which skips the window tests
+set(expect sh ${CMAKE_CURRENT_SOURCE_DIR}/expect_output.sh)
+set(views --audio null --midi-in none --run-for 2)
+
 if(TARGET dev_embedded_host AND TARGET saw_filter)
     if(APPLE)
         set(saw_filter_path $<TARGET_BUNDLE_DIR:saw_filter>)
@@ -48,15 +58,18 @@ if(TARGET dev_embedded_host AND TARGET saw_filter)
         set(saw_filter_path $<TARGET_FILE:saw_filter>)
         set(saw_filter_gui_api x11)
     endif()
-    # the remote view and the embedded host against the real plugin, loaded the way the host
-    # loads it; kept apart from deh_tests, which links the plugin's code and would clash
+    # loads the real bundle, so kept apart from deh_tests, which links the plugin's code
     add_executable(deh_host_tests remote_controls_host_test.cpp embedded_saw_filter_test.cpp
         handheld_host_test.cpp)
     target_link_libraries(deh_host_tests PRIVATE deh-app deh-warnings Catch2::Catch2WithMain)
     target_compile_definitions(deh_host_tests PRIVATE DEH_SAW_FILTER_PATH="${saw_filter_path}")
     add_dependencies(deh_host_tests saw_filter)
-    add_test(NAME host_remote_controls COMMAND deh_host_tests)
-    set(expect sh ${CMAKE_CURRENT_SOURCE_DIR}/expect_output.sh)
+    catch_discover_tests(deh_host_tests
+        TEST_PREFIX "host: "
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES TIMEOUT 120)
+
+
     add_test(NAME saw_filter_print
         COMMAND ${expect}
             "id: org.dev-embedded-host.saw-filter"
@@ -71,81 +84,70 @@ if(TARGET dev_embedded_host AND TARGET saw_filter)
             "PASS  opt in" "PASS  display render" "PASS  scripted inputs" "PASS  suspend/resume"
             ", 0 fail"
             -- $<TARGET_FILE:dev_embedded_host> --validate ${saw_filter_path})
-    # opens a real window briefly; needs an X display on linux
     add_test(NAME saw_filter_clapgui
-        COMMAND sh -c "[ \"$(uname)\" = Darwin ] || [ -n \"$DISPLAY\" ] || exit 77; exec \"$@\""
-            sh ${expect} "gui: ${saw_filter_gui_api} embedded" "closed cleanly"
-            -- $<TARGET_FILE:dev_embedded_host> --audio null --midi-in none --run-for 2
-            --clapgui ${saw_filter_path})
-    # no semicolon in the script, as it would split the list
-    set(needs_display sh -c
-        "[ \"$(uname)\" = Darwin ] || [ -n \"$DISPLAY\" ] || exit 77 && exec \"$@\"" sh)
+        COMMAND ${expect} "gui: ${saw_filter_gui_api} embedded" "closed cleanly"
+            -- $<TARGET_FILE:dev_embedded_host> ${views} --clapgui ${saw_filter_path})
     add_test(NAME saw_filter_remotecontrols
-        COMMAND ${needs_display} ${expect}
+        COMMAND ${expect}
             "remote controls: 1 pages, showing \"Saw Filter / Main (1 of 1)\"" "closed cleanly"
-            -- $<TARGET_FILE:dev_embedded_host> --audio null --midi-in none --run-for 2
-            --remotecontrols ${saw_filter_path})
+            -- $<TARGET_FILE:dev_embedded_host> ${views} --remotecontrols ${saw_filter_path})
     add_test(NAME saw_filter_clapgui_remotecontrols
-        COMMAND ${needs_display} ${expect}
+        COMMAND ${expect}
             "gui: ${saw_filter_gui_api} embedded" "remote controls: 1 pages" "closed cleanly"
-            -- $<TARGET_FILE:dev_embedded_host> --audio null --midi-in none --run-for 2
-            --clapgui --remotecontrols ${saw_filter_path})
+            -- $<TARGET_FILE:dev_embedded_host> ${views} --clapgui --remotecontrols
+            ${saw_filter_path})
     add_test(NAME saw_filter_all
-        COMMAND ${needs_display} ${expect}
+        COMMAND ${expect}
             "gui: ${saw_filter_gui_api} embedded" "remote controls: 1 pages"
             "handheld: " "the plugin draws the screen"
             "presets: the plugin has no preset discovery factory" "closed cleanly"
-            -- $<TARGET_FILE:dev_embedded_host> --audio null --midi-in none --run-for 2
-            --all ${saw_filter_path})
+            -- $<TARGET_FILE:dev_embedded_host> ${views} --all ${saw_filter_path})
     add_test(NAME saw_filter_embeddedgui
-        COMMAND ${needs_display} ${expect}
+        COMMAND ${expect}
             "handheld: " "screen 640x480, the plugin draws the screen" "closed cleanly"
-            -- $<TARGET_FILE:dev_embedded_host> --audio null --midi-in none --run-for 2
-            --embeddedgui ${saw_filter_path})
-    set_tests_properties(saw_filter_clapgui saw_filter_remotecontrols
-        saw_filter_clapgui_remotecontrols saw_filter_all saw_filter_embeddedgui
-        PROPERTIES SKIP_RETURN_CODE 77)
+            -- $<TARGET_FILE:dev_embedded_host> ${views} --embeddedgui ${saw_filter_path})
+    set_tests_properties(saw_filter_print saw_filter_validate saw_filter_clapgui
+        saw_filter_remotecontrols saw_filter_clapgui_remotecontrols saw_filter_all
+        saw_filter_embeddedgui
+        PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 endif()
 
-# runs the host on an installed plugin; skipped when the plugin is not there
+# smoke tests on an installed plugin, skipped when there is none
 if(TARGET dev_embedded_host)
-    if(APPLE)
-        set(deh_default_plugin "$ENV{HOME}/Library/Audio/Plug-Ins/CLAP/Six Sines.clap")
+    set(DEH_TEST_PLUGIN "" CACHE STRING
+        "an installed plugin for the host smoke tests; empty looks for one at each configure")
+    if(DEH_TEST_PLUGIN)
+        set(test_plugin "${DEH_TEST_PLUGIN}")
+    elseif(APPLE)
+        set(test_plugin "$ENV{HOME}/Library/Audio/Plug-Ins/CLAP/Six Sines.clap")
     else()
-        set(deh_default_plugin "$ENV{HOME}/.clap/Six Sines.clap")
-        if(NOT EXISTS "${deh_default_plugin}" AND EXISTS "$ENV{HOME}/.clap/Surge XT.clap")
-            set(deh_default_plugin "$ENV{HOME}/.clap/Surge XT.clap")
+        set(test_plugin "$ENV{HOME}/.clap/Six Sines.clap")
+        if(NOT EXISTS "${test_plugin}" AND EXISTS "$ENV{HOME}/.clap/Surge XT.clap")
+            set(test_plugin "$ENV{HOME}/.clap/Surge XT.clap")
         endif()
     endif()
-    set(DEH_TEST_PLUGIN "${deh_default_plugin}"
-        CACHE STRING "an installed plugin for the host smoke tests")
-    foreach(mode list print validate)
-        add_test(NAME host_${mode}
-            COMMAND sh -c "test -e \"$1\" || exit 77; exec \"$0\" --${mode} \"$1\""
-                $<TARGET_FILE:dev_embedded_host> "${DEH_TEST_PLUGIN}")
-        set_tests_properties(host_${mode} PROPERTIES SKIP_RETURN_CODE 77)
-    endforeach()
-    set_tests_properties(host_print PROPERTIES PASS_REGULAR_EXPRESSION "extensions:.*params:")
+    # no semicolon in the script, as it would split the list
+    set(needs_plugin sh -c "test -e \"$1\" || exit 77 && shift && exec \"$@\"" sh
+        "${test_plugin}" ${expect})
+    set(host $<TARGET_FILE:dev_embedded_host>)
+    add_test(NAME host_list
+        COMMAND ${needs_plugin} " plugin" -- ${host} --list "${test_plugin}")
+    add_test(NAME host_print
+        COMMAND ${needs_plugin} "extensions:" "params:" -- ${host} --print "${test_plugin}")
+    add_test(NAME host_validate
+        COMMAND ${needs_plugin} "validate: " ", 0 fail" -- ${host} --validate "${test_plugin}")
     add_test(NAME host_print_presets
-        COMMAND sh -c "test -e \"$1\" || exit 77; exec \"$0\" --print-presets \"$1\""
-            $<TARGET_FILE:dev_embedded_host> "${DEH_TEST_PLUGIN}")
-    set_tests_properties(host_print_presets PROPERTIES SKIP_RETURN_CODE 77
-        PASS_REGULAR_EXPRESSION "presets: [^\n]* presets in|no preset discovery factory")
+        COMMAND ${needs_plugin} "presets: " -- ${host} --print-presets "${test_plugin}")
     # opens the browser from the cache if there is one; never scans, so writes nothing
     add_test(NAME host_presets
-        COMMAND sh -c "test -e \"$1\" || exit 77
-            [ \"$(uname)\" = Darwin ] || [ -n \"$DISPLAY\" ] || exit 77
-            exec \"$0\" --audio null --midi-in none --run-for 2 --presets \"$1\""
-            $<TARGET_FILE:dev_embedded_host> "${DEH_TEST_PLUGIN}")
-    set_tests_properties(host_presets PROPERTIES SKIP_RETURN_CODE 77
-        PASS_REGULAR_EXPRESSION "presets: .*closed cleanly")
+        COMMAND ${needs_plugin} "presets: " "closed cleanly"
+            -- ${host} ${views} --presets "${test_plugin}")
     # the handheld on a plugin without the extension still opens, and says so
     add_test(NAME host_embeddedgui
-        COMMAND sh -c "test -e \"$1\" || exit 77
-            [ \"$(uname)\" = Darwin ] || [ -n \"$DISPLAY\" ] || exit 77
-            exec \"$0\" --audio null --midi-in none --run-for 2 --embeddedgui \"$1\""
-            $<TARGET_FILE:dev_embedded_host> "${DEH_TEST_PLUGIN}")
-    set_tests_properties(host_embeddedgui PROPERTIES SKIP_RETURN_CODE 77
-        PASS_REGULAR_EXPRESSION "handheld: .*plugin does not use clap.embedded-hardware.*closed cleanly")
-    set_tests_properties(host_validate PROPERTIES PASS_REGULAR_EXPRESSION "validate: .*, 0 fail")
+        COMMAND ${needs_plugin}
+            "handheld: " "plugin does not use clap.embedded-hardware" "closed cleanly"
+            -- ${host} ${views} --embeddedgui "${test_plugin}")
+    set_tests_properties(host_list host_print host_validate host_print_presets host_presets
+        host_embeddedgui
+        PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 endif()

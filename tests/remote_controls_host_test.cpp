@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "app/remote_controls_view.h"
 #include "core/plugin_instance.h"
 #include "core/plugin_library.h"
@@ -6,6 +20,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -211,13 +226,6 @@ TEST_CASE("remote view edits reach the plugin and plugin changes reach the view"
         REQUIRE(h.instance->state()->load(h.instance->plugin(), &s.in));
         CHECK(view.model().slots[1].normalised == Approx(spec.def + 0.1));
         CHECK(h.platform.last->invalidations > before);
-    }
-
-    SECTION("a value from the plugin moves the slot")
-    {
-        // the observer path the audio thread's param outputs take
-        view.paramValueChanged(spec.id, 0.75);
-        CHECK(view.model().slots[1].normalised == Approx(0.75));
     }
     view.close();
 }

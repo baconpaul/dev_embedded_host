@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "core/poll_main_loop.h"
 
 #include <clap/ext/posix-fd-support.h>
@@ -79,4 +93,54 @@ TEST_CASE("poll loop reports readable fds")
     REQUIRE_FALSE(loop.removeFd(p[0]));
     close(p[0]);
     close(p[1]);
+}
+
+TEST_CASE("poll loop timers keep their schedule rather than drifting by the wake latency")
+{
+    using namespace std::chrono;
+    PollMainLoop loop;
+    int ticks = 0;
+    loop.addTimer(100, [&] { ++ticks; });
+    auto start = steady_clock::now();
+    std::this_thread::sleep_until(start + milliseconds(130));
+    loop.iterate(0);
+    REQUIRE(ticks == 1);
+    // due at 200 ms; one scheduled from the late tick would be due at 230 ms
+    std::this_thread::sleep_until(start + milliseconds(210));
+    loop.iterate(0);
+    REQUIRE(ticks == 2);
+}
+
+TEST_CASE("poll loop waits until a timer is due rather than spinning just before it")
+{
+    PollMainLoop loop;
+    bool fired = false;
+    loop.addTimer(3, [&] { fired = true; });
+    int passes = 0;
+    while (!fired && passes < 1000) {
+        loop.iterate(1000);
+        ++passes;
+    }
+    REQUIRE(fired);
+    REQUIRE(passes <= 3);
+}
+
+TEST_CASE("poll loop reports a closed but registered fd once, then stops polling it")
+{
+    PollMainLoop loop;
+    int p[2];
+    REQUIRE(pipe(p) == 0);
+    int errors = 0, calls = 0;
+    REQUIRE(loop.addFd(p[0], CLAP_POSIX_FD_READ, [&](uint32_t flags) {
+        ++calls;
+        if (flags & CLAP_POSIX_FD_ERROR)
+            ++errors;
+    }));
+    close(p[0]);
+    close(p[1]);
+    for (int i = 0; i < 5; ++i)
+        loop.iterate(0);
+    REQUIRE(calls == 1);
+    REQUIRE(errors == 1);
+    REQUIRE(loop.removeFd(p[0]));
 }

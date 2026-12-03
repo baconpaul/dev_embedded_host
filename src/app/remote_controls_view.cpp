@@ -1,4 +1,21 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "remote_controls_view.h"
+
+#include "palette.h"
+#include "text.h"
 
 #include "canvas/painter.h"
 
@@ -11,9 +28,8 @@ namespace deh
 
 namespace
 {
-constexpr Color kBackground = rgb(14, 16, 20);
-constexpr Color kPanel = rgb(26, 29, 36);
-constexpr Color kPanelTop = rgb(31, 34, 42);
+using namespace palette;
+
 constexpr Color kPanelSelected = rgb(36, 40, 51);
 constexpr Color kPanelSelectedTop = rgb(44, 49, 62);
 constexpr Color kPanelEmpty = rgb(19, 21, 26);
@@ -23,10 +39,7 @@ constexpr Color kKnobLight = rgb(74, 79, 94);
 constexpr Color kKnobDark = rgb(40, 43, 52);
 constexpr Color kKnobEdge = rgb(86, 92, 108);
 constexpr Color kShadow = rgb(0, 0, 0);
-constexpr Color kText = rgb(226, 228, 236);
-constexpr Color kDim = rgb(130, 136, 150);
 constexpr Color kTextEmpty = rgb(64, 68, 78);
-constexpr Color kButton = rgb(34, 38, 48);
 
 constexpr double kTitleSize = 15;
 constexpr double kLabelSize = 14;
@@ -50,11 +63,6 @@ Color slotColour(int i)
         rgb(244, 96, 92),  rgb(255, 162, 64), rgb(236, 210, 72),  rgb(112, 208, 104),
         rgb(72, 200, 196), rgb(92, 152, 255), rgb(172, 124, 255), rgb(238, 112, 196)};
     return colours[(size_t)(i & 7)];
-}
-
-std::string fit(const Painter &p, const std::string &s, double width, double size)
-{
-    return p.fitted(s, width, size);
 }
 
 void drawSlot(Painter &p, const Rect &r, int index, const RemoteSlotModel &s, bool selected,
@@ -85,18 +93,23 @@ void drawSlot(Painter &p, const Rect &r, int index, const RemoteSlotModel &s, bo
     p.text(numberBox, number, selected ? colour : kDim, kSmallSize, Align::Start);
 
     double n = std::clamp(s.normalised, 0.0, 1.0);
+    auto arcColour = s.readOnly ? mix(colour, kTrack, 160) : colour;
+    auto textColour = s.readOnly ? kDim : kText;
     p.arc(cx, cy, 30, 4, kKnobStart, kKnobSweep, kTrack);
     if (n > 0)
-        p.arc(cx, cy, 30, 4, kKnobStart, kKnobSweep * n, colour);
+        p.arc(cx, cy, 30, 4, kKnobStart, kKnobSweep * n, arcColour);
     p.softCircle(cx, cy + 2, 20, 4, kShadow, 0.4);
-    p.fillCircleShaded(cx, cy, 20, kKnobLight, kKnobDark);
+    if (s.readOnly)
+        p.fillCircle(cx, cy, 20, kKnobDark);
+    else
+        p.fillCircleShaded(cx, cy, 20, kKnobLight, kKnobDark);
     p.strokeCircle(cx, cy, 20, active ? colour : kKnobEdge, active ? 1.5 : 1);
     double a = (kKnobStart + kKnobSweep * n) * kPi / 180;
     p.line(cx + 6 * std::sin(a), cy - 6 * std::cos(a), cx + 15 * std::sin(a), cy - 15 * std::cos(a),
-           kText, 2.5);
+           textColour, 2.5);
 
-    p.text(nameBox, fit(p, s.name, nameBox.w, kNameSize), kText, kNameSize);
-    p.text(valueBox, fit(p, s.value, valueBox.w, kNameSize), active ? colour : kDim, kNameSize);
+    p.text(nameBox, p.fitted(s.name, nameBox.w, kNameSize), textColour, kNameSize);
+    p.text(valueBox, p.fitted(s.value, valueBox.w, kNameSize), active ? colour : kDim, kNameSize);
 }
 
 void drawArrow(Painter &p, const Rect &r, bool left, bool enabled)
@@ -158,7 +171,7 @@ void renderRemoteControls(Canvas &c, const RemoteViewModel &m, double scale)
     Painter p(c, scale);
     p.fill(kBackground);
     p.text(RectF{16, 10, 280, 20}, "Remote Controls", kText, kTitleSize, Align::Start);
-    p.text(RectF{300, 10, kWidth - 316, 20}, fit(p, m.pluginName, kWidth - 316, kNameSize), kDim,
+    p.text(RectF{300, 10, kWidth - 316, 20}, p.fitted(m.pluginName, kWidth - 316, kNameSize), kDim,
            kNameSize, Align::End);
     p.fillRect(RectF{16, 36, kWidth - 32, 1}, kTrack);
 
@@ -166,12 +179,12 @@ void renderRemoteControls(Canvas &c, const RemoteViewModel &m, double scale)
     drawArrow(p, prevButton(), true, paging);
     drawArrow(p, nextButton(), false, paging);
     RectF lr = pageLabel();
-    p.text(lr, fit(p, remotePageLabel(m), lr.w, kLabelSize), m.pageCount > 0 ? kText : kDim,
+    p.text(lr, p.fitted(remotePageLabel(m), lr.w, kLabelSize), m.pageCount > 0 ? kText : kDim,
            kLabelSize);
 
     if (!m.notice.empty() && m.hasSlots) {
         RectF nr{16, 82, kWidth - 32, 18};
-        p.text(nr, fit(p, m.notice, nr.w, kNameSize), kDim, kNameSize);
+        p.text(nr, p.fitted(m.notice, nr.w, kNameSize), kDim, kNameSize);
     } else if (!m.pageTabs.empty()) {
         int count = (int)m.pageTabs.size();
         for (int i = 0; i < count; ++i) {
@@ -182,7 +195,7 @@ void renderRemoteControls(Canvas &c, const RemoteViewModel &m, double scale)
             p.fillRoundRect(r, 5, current ? kPanelSelected : kPanel);
             if (current)
                 p.fillRoundRect(RectF{r.x + 8, r.bottom() - 2, r.w - 16, 2}, 1, kText);
-            p.text(r, fit(p, m.pageTabs[(size_t)i], r.w - 10, kSmallSize), current ? kText : kDim,
+            p.text(r, p.fitted(m.pageTabs[(size_t)i], r.w - 10, kSmallSize), current ? kText : kDim,
                    kSmallSize);
         }
     }
@@ -193,15 +206,14 @@ void renderRemoteControls(Canvas &c, const RemoteViewModel &m, double scale)
     } else {
         RectF body{16, 108, kWidth - 32, 272};
         p.fillRoundRect(body, 8, kPanelEmpty);
-        p.text(body, fit(p, m.notice, body.w - 24, kLabelSize), kDim, kLabelSize);
+        p.text(body, p.fitted(m.notice, body.w - 24, kLabelSize), kDim, kLabelSize);
     }
 
     RectF hint{16, kHeight - 20, kWidth - 32, 14};
     p.text(hint,
-           fit(p,
-               "drag or wheel: edit   shift: fine   double-click: reset   "
-               "left, right, tab: page   1-8, up, down: pick and step",
-               hint.w, kHintSize),
+           p.fitted("drag or wheel: edit   shift: fine   double-click: reset   "
+                    "left, right, tab: page   1-8, up, down: pick and step",
+                    hint.w, kHintSize),
            kTextEmpty, kHintSize);
 }
 
@@ -227,8 +239,8 @@ std::array<bool, kRemoteSlots> remoteSlotsToPaint(const RemoteViewModel &a,
     for (int i = 0; i < kRemoteSlots; ++i) {
         auto &x = a.slots[(size_t)i];
         auto &y = b.slots[(size_t)i];
-        out[(size_t)i] = whole || x.present != y.present || x.name != y.name ||
-                         x.value != y.value || x.normalised != y.normalised ||
+        out[(size_t)i] = whole || x.present != y.present || x.readOnly != y.readOnly ||
+                         x.name != y.name || x.value != y.value || x.normalised != y.normalised ||
                          (a.selected == i) != (b.selected == i) ||
                          (a.active == i) != (b.active == i);
     }
@@ -274,7 +286,7 @@ double remoteStepValue(const ParamRange &r, double value, double notches, bool f
 
 RemoteControlsView::RemoteControlsView(Platform &platform, PluginInstance &instance,
                                        std::function<void()> onClosed)
-    : platform_(platform), instance_(instance), onClosed_(std::move(onClosed))
+    : CanvasView(platform, instance, std::move(onClosed), "Remote Controls")
 {}
 
 RemoteControlsView::~RemoteControlsView()
@@ -292,19 +304,8 @@ bool RemoteControlsView::open(std::string &err)
     }
     readParamInfo();
     readPages();
-    std::string name = instance_.descriptor() ? instance_.descriptor()->name : "plugin";
-    WindowSpec spec;
-    spec.title = name + " \xE2\x80\x94 Remote Controls";
-    spec.width = remote_layout::kWidth;
-    spec.height = remote_layout::kHeight;
-    spec.highResolution = true;
-    // a new window has a blank canvas
-    paintedScale_ = 0;
-    window_ = platform_.createCanvasWindow(spec, this);
-    if (!window_) {
-        err = "could not create the remote controls window";
+    if (!openWindow(remote_layout::kWidth, remote_layout::kHeight, err))
         return false;
-    }
     instance_.addObserver(this);
     observing_ = true;
     window_->show();
@@ -319,14 +320,13 @@ void RemoteControlsView::close()
         instance_.removeObserver(this);
         observing_ = false;
     }
-    window_.reset();
+    closeWindow();
 }
 
 void RemoteControlsView::hide()
 {
     endDrag();
-    if (window_)
-        window_->hide();
+    CanvasView::hide();
 }
 
 void RemoteControlsView::readParamInfo()
@@ -355,8 +355,8 @@ void RemoteControlsView::readPages()
             if (!rc->get(plugin(), i, &p))
                 continue;
             Page page;
-            page.section = p.section_name;
-            page.name = p.page_name;
+            page.section = fixedString(p.section_name);
+            page.name = fixedString(p.page_name);
             page.id = p.page_id;
             std::copy(std::begin(p.param_ids), std::end(p.param_ids), page.params.begin());
             pages_.push_back(page);
@@ -417,7 +417,7 @@ void RemoteControlsView::readValues()
         if (s.present && params && params->get_value(plugin(), s.id, &v))
             s.value = v;
     }
-    invalidate();
+    invalidateWindow();
 }
 
 ParamRange RemoteControlsView::range(const Slot &s) const
@@ -454,28 +454,22 @@ RemoteViewModel RemoteControlsView::model() const
         if (!s.present)
             continue;
         ms.present = true;
-        ms.name = s.info.name;
+        ms.readOnly = (s.info.flags & CLAP_PARAM_IS_READONLY) != 0;
+        ms.name = fixedString(s.info.name);
         ms.normalised = remoteNormalised(range(s), s.value);
         char text[128] = {};
         if (!params || !params->value_to_text(plugin(), s.id, s.value, text, sizeof(text)) ||
             !text[0])
             std::snprintf(text, sizeof(text), "%.3f", s.value);
-        ms.value = text;
+        ms.value = fixedString(text);
     }
     return m;
-}
-
-void RemoteControlsView::invalidate()
-{
-    if (window_)
-        window_->invalidate();
 }
 
 void RemoteControlsView::paint(Canvas &canvas, double scale)
 {
     auto m = model();
-    bool whole = scale != paintedScale_ || canvas.width() != paintedWidth_ ||
-                 canvas.height() != paintedHeight_;
+    bool whole = canvasChanged(canvas, scale);
     bool changedElsewhere = false;
     auto slots = remoteSlotsToPaint(painted_, m, changedElsewhere);
     if (whole || changedElsewhere) {
@@ -486,9 +480,6 @@ void RemoteControlsView::paint(Canvas &canvas, double scale)
                 renderRemoteSlot(canvas, m, i, scale);
     }
     painted_ = std::move(m);
-    paintedScale_ = scale;
-    paintedWidth_ = canvas.width();
-    paintedHeight_ = canvas.height();
 }
 
 int RemoteControlsView::slotAt(int x, int y) const
@@ -497,6 +488,14 @@ int RemoteControlsView::slotAt(int x, int y) const
         if (remote_layout::slot(i).inset(4).contains(x, y))
             return i;
     return -1;
+}
+
+bool RemoteControlsView::editable(int slot) const
+{
+    if (slot < 0 || slot >= kRemoteSlots)
+        return false;
+    auto &s = slots_[(size_t)slot];
+    return s.present && !(s.info.flags & CLAP_PARAM_IS_READONLY);
 }
 
 void RemoteControlsView::setPage(int index)
@@ -520,17 +519,19 @@ void RemoteControlsView::movePage(int delta)
 void RemoteControlsView::editOnce(int slot, double value)
 {
     auto &s = slots_[(size_t)slot];
-    if (!s.present || value == s.value)
+    if (!editable(slot) || value == s.value)
         return;
-    instance_.setParamValue(s.id, value);
+    // a full queue drops the edit, so the slot keeps what the plugin has
+    if (!instance_.setParamValue(s.id, value))
+        return;
     s.value = value;
-    invalidate();
+    invalidateWindow();
 }
 
 void RemoteControlsView::endDrag()
 {
     if (dragSlot_ >= 0)
-        invalidate();
+        invalidateWindow();
     dragSlot_ = -1;
 }
 
@@ -559,7 +560,9 @@ void RemoteControlsView::onMouseDown(int x, int y, MouseButton button, uint32_t 
         return;
     endDrag();
     selected_ = k;
-    invalidate();
+    invalidateWindow();
+    if (!editable(k))
+        return;
     auto &s = slots_[(size_t)k];
     if (clicks >= 2) {
         editOnce(k, s.info.default_value);
@@ -583,12 +586,7 @@ void RemoteControlsView::onMouseMove(int x, int y, uint32_t mods)
         dragStart_ = s.value;
         dragStartY_ = y;
     }
-    double v = remoteDragValue(range(s), dragStart_, dragStartY_ - y, fine);
-    if (v == s.value)
-        return;
-    instance_.setParamValue(s.id, v);
-    s.value = v;
-    invalidate();
+    editOnce(dragSlot_, remoteDragValue(range(s), dragStart_, dragStartY_ - y, fine));
 }
 
 void RemoteControlsView::onMouseUp(int x, int y, MouseButton button, uint32_t mods)
@@ -600,7 +598,7 @@ void RemoteControlsView::onMouseUp(int x, int y, MouseButton button, uint32_t mo
 void RemoteControlsView::onWheel(int x, int y, double dy, uint32_t mods)
 {
     int k = slotAt(x, y);
-    if (k < 0 || k == dragSlot_ || !slots_[(size_t)k].present)
+    if (k == dragSlot_ || !editable(k))
         return;
     auto &s = slots_[(size_t)k];
     auto r = range(s);
@@ -622,7 +620,7 @@ void RemoteControlsView::onKey(KeyCode key, bool down, bool repeat, uint32_t mod
     bool shift = (mods & kModShift) != 0;
     if (int d = keyDigit(key); d >= 1 && d <= kRemoteSlots) {
         selected_ = d - 1;
-        invalidate();
+        invalidateWindow();
         return;
     }
     switch (key) {
@@ -637,24 +635,15 @@ void RemoteControlsView::onKey(KeyCode key, bool down, bool repeat, uint32_t mod
         break;
     case KeyCode::Up:
     case KeyCode::Down: {
-        if (selected_ < 0 || dragSlot_ == selected_)
+        if (dragSlot_ == selected_ || !editable(selected_))
             break;
         auto &s = slots_[(size_t)selected_];
-        if (s.present)
-            editOnce(selected_,
-                     remoteStepValue(range(s), s.value, key == KeyCode::Up ? 1 : -1, shift));
+        editOnce(selected_, remoteStepValue(range(s), s.value, key == KeyCode::Up ? 1 : -1, shift));
         break;
     }
     default:
         break;
     }
-}
-
-void RemoteControlsView::onCloseRequested()
-{
-    hide();
-    if (onClosed_)
-        onClosed_();
 }
 
 void RemoteControlsView::paramValueChanged(clap_id id, double value)
@@ -665,7 +654,7 @@ void RemoteControlsView::paramValueChanged(clap_id id, double value)
         if (!s.present || s.id != id || s.value == value || (int)i == dragSlot_)
             continue;
         s.value = value;
-        invalidate();
+        invalidateWindow();
     }
 }
 
@@ -679,7 +668,7 @@ void RemoteControlsView::paramsRescanned(clap_param_rescan_flags flags)
     if (flags & CLAP_PARAM_RESCAN_VALUES)
         readValues();
     else
-        invalidate();
+        invalidateWindow();
 }
 
 void RemoteControlsView::remoteControlsChanged()

@@ -1,8 +1,24 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "canvas.h"
 
 #include "font8x8.h"
+#include "utf8.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 
 namespace deh
@@ -21,12 +37,41 @@ int64_t circleLimit(int r)
 // printable ascii as is, anything else as one question mark per character
 template <typename F> void forEachGlyph(std::string_view s, F &&f)
 {
-    for (unsigned char ch : s) {
-        if (ch < 0x80)
-            f((uint8_t)((ch >= 0x20 && ch <= 0x7e) ? ch : '?'));
-        else if ((ch & 0xc0) != 0x80)
-            f((uint8_t)'?');
+    forEachCodepoint(s, [&](uint32_t cp) { f((uint8_t)((cp >= 0x20 && cp <= 0x7e) ? cp : '?')); });
+}
+
+// liang-barsky; false when the segment misses the box
+bool clipSegment(double &x0, double &y0, double &x1, double &y1, double l, double t, double r,
+                 double b)
+{
+    double t0 = 0, t1 = 1, dx = x1 - x0, dy = y1 - y0;
+    auto edge = [&](double p, double q) {
+        if (p == 0)
+            return q >= 0;
+        double u = q / p;
+        if (p < 0) {
+            if (u > t1)
+                return false;
+            t0 = std::max(t0, u);
+        } else {
+            if (u < t0)
+                return false;
+            t1 = std::min(t1, u);
+        }
+        return true;
+    };
+    if (!edge(-dx, x0 - l) || !edge(dx, r - x0) || !edge(-dy, y0 - t) || !edge(dy, b - y0))
+        return false;
+    double ox = x0, oy = y0;
+    if (t1 < 1) {
+        x1 = ox + t1 * dx;
+        y1 = oy + t1 * dy;
     }
+    if (t0 > 0) {
+        x0 = ox + t0 * dx;
+        y0 = oy + t0 * dy;
+    }
+    return true;
 }
 } // namespace
 
@@ -41,11 +86,13 @@ Color mix(Color a, Color b, uint32_t t)
 
 Rect Rect::intersect(const Rect &o) const
 {
+    // 64 bit, as x + w overflows int at the extremes
     int l = std::max(x, o.x), t = std::max(y, o.y);
-    int r = std::min(right(), o.right()), b = std::min(bottom(), o.bottom());
+    int64_t r = std::min({(int64_t)x + w, (int64_t)o.x + o.w, (int64_t)INT_MAX});
+    int64_t b = std::min({(int64_t)y + h, (int64_t)o.y + o.h, (int64_t)INT_MAX});
     if (r <= l || b <= t)
         return {l, t, 0, 0};
-    return {l, t, r - l, b - t};
+    return {l, t, (int)std::min<int64_t>(r - l, INT_MAX), (int)std::min<int64_t>(b - t, INT_MAX)};
 }
 
 Canvas::Canvas(int width, int height)
@@ -54,10 +101,60 @@ Canvas::Canvas(int width, int height)
 }
 
 Canvas::Canvas(uint32_t *pixels, int width, int height, int strideBytes)
-    : px_(pixels), width_(std::max(width, 0)), height_(std::max(height, 0)),
-      stride_(strideBytes / 4)
 {
+    if (pixels && width > 0 && height > 0 && (int64_t)strideBytes >= (int64_t)width * 4) {
+        px_ = pixels;
+        width_ = width;
+        height_ = height;
+        stride_ = strideBytes / 4;
+    }
     clip_ = bounds();
+}
+
+Canvas::Canvas(const Canvas &o)
+    : owned_(o.owned_), px_(o.ownsPixels() ? owned_.data() : o.px_), width_(o.width_),
+      height_(o.height_), stride_(o.stride_), clip_(o.clip_)
+{}
+
+Canvas &Canvas::operator=(const Canvas &o)
+{
+    if (this != &o) {
+        owned_ = o.owned_;
+        px_ = o.ownsPixels() ? owned_.data() : o.px_;
+        width_ = o.width_;
+        height_ = o.height_;
+        stride_ = o.stride_;
+        clip_ = o.clip_;
+    }
+    return *this;
+}
+
+Canvas::Canvas(Canvas &&o) noexcept
+{
+    *this = std::move(o);
+}
+
+Canvas &Canvas::operator=(Canvas &&o) noexcept
+{
+    if (this != &o) {
+        bool owned = o.ownsPixels();
+        owned_ = std::move(o.owned_);
+        px_ = owned ? owned_.data() : o.px_;
+        width_ = o.width_;
+        height_ = o.height_;
+        stride_ = o.stride_;
+        clip_ = o.clip_;
+        o.owned_.clear();
+        o.px_ = nullptr;
+        o.width_ = o.height_ = o.stride_ = 0;
+        o.clip_ = {};
+    }
+    return *this;
+}
+
+bool Canvas::ownsPixels() const
+{
+    return !owned_.empty() && px_ == owned_.data();
 }
 
 void Canvas::resize(int width, int height)
@@ -131,6 +228,19 @@ void Canvas::vline(int x, int y0, int y1, Color c)
 
 void Canvas::line(int x0, int y0, int x1, int y1, Color c, int thickness)
 {
+    if (clip_.empty())
+        return;
+    thickness = std::min(thickness, 2 * std::max(width_, height_) + 1);
+    // far off ends are clipped before the walk; the slack keeps nearby lines pixel exact
+    int margin = std::max(thickness, 1) / 2 + 4096;
+    double fx0 = x0, fy0 = y0, fx1 = x1, fy1 = y1;
+    if (!clipSegment(fx0, fy0, fx1, fy1, (double)clip_.x - margin, (double)clip_.y - margin,
+                     (double)clip_.right() - 1 + margin, (double)clip_.bottom() - 1 + margin))
+        return;
+    x0 = (int)std::lround(fx0);
+    y0 = (int)std::lround(fy0);
+    x1 = (int)std::lround(fx1);
+    y1 = (int)std::lround(fy1);
     int dx = std::abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
     int dy = -std::abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
     int err = dx + dy;
@@ -261,7 +371,11 @@ void Canvas::blit(const uint32_t *src, int srcWidth, int srcHeight, int srcStrid
 {
     if (!src || scale <= 0)
         return;
-    auto a = Rect{dx, dy, srcWidth * scale, srcHeight * scale}.intersect(clip_);
+    if (srcWidth <= 0 || srcHeight <= 0)
+        return;
+    auto a = Rect{dx, dy, (int)std::min<int64_t>((int64_t)srcWidth * scale, INT_MAX),
+                  (int)std::min<int64_t>((int64_t)srcHeight * scale, INT_MAX)}
+                 .intersect(clip_);
     int srcStride = srcStrideBytes / 4;
     for (int y = a.y; y < a.bottom(); ++y) {
         auto *s = src + (size_t)((y - dy) / scale) * (size_t)srcStride;

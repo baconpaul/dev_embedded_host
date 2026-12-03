@@ -1,6 +1,6 @@
 #!/bin/sh
 # usage: expect_output.sh <text>... -- <command> [args...]
-# runs the command; fails unless it exits 0 and its output holds every text
+# runs the command; fails unless it exits 0 and its output holds every text; 77 is a skip
 set -f
 texts=""
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
@@ -16,6 +16,9 @@ shift
 out=$("$@" 2>&1)
 rc=$?
 printf '%s\n' "$out"
+if [ $rc -eq 77 ]; then
+    exit 77
+fi
 if [ $rc -ne 0 ]; then
     echo "expect_output: exit code $rc"
     exit 1

@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_TESTS_SAW_FILTER_FAKES_H
 #define DEH_TESTS_SAW_FILTER_FAKES_H
 
@@ -26,6 +40,9 @@ struct FakeHost
     int flushRequests{0}, callbackRequests{0}, rescans{0};
     int mainThreadRequests{0}, frameRequests{0};
     std::vector<clap_embedded_hardware_element_info_t> elements;
+    std::vector<clap_id> panels{kPanelId};
+    // light details by element, over the defaults detail() makes up
+    std::vector<std::pair<clap_id, clap_embedded_hardware_detail_light_t>> lights;
     static constexpr clap_id kDeviceId = 5;
     static constexpr clap_id kPanelId = 1;
 
@@ -48,11 +65,11 @@ struct FakeHost
     static FakeHost *from(const clap_host_t *h) { return static_cast<FakeHost *>(h->host_data); }
 
     void add(clap_id id, uint32_t kind, uint32_t role, clap_id parent = CLAP_INVALID_ID,
-             uint32_t flags = 0)
+             uint32_t flags = 0, clap_id panel = kPanelId)
     {
         clap_embedded_hardware_element_info_t e{};
         e.id = id;
-        e.panel_id = kPanelId;
+        e.panel_id = panel;
         e.parent_id = parent;
         e.kind = kind;
         e.role = role;
@@ -81,6 +98,9 @@ struct FakeHost
         };
         bool light = e->kind == CLAP_EMBEDDED_HARDWARE_KIND_LED ||
                      e->kind == CLAP_EMBEDDED_HARDWARE_KIND_LED_RING;
+        for (auto &[lid, d] : lights)
+            if (lid == id && type == CLAP_EMBEDDED_HARDWARE_DETAIL_LIGHT && light)
+                return fill(d);
         if (type == CLAP_EMBEDDED_HARDWARE_DETAIL_LIGHT && light) {
             clap_embedded_hardware_detail_light_t d{};
             d.color_model = CLAP_EMBEDDED_HARDWARE_COLOR_RGB;
@@ -103,6 +123,40 @@ struct FakeHost
             return fill(d);
         }
         return false;
+    }
+
+    // a left stick with an LED ring round it, the ring on an arc
+    void addLeftStick(clap_id stick, clap_id ring, uint32_t pixels, double arcStart,
+                      double arcSweep)
+    {
+        add(stick, CLAP_EMBEDDED_HARDWARE_KIND_STICK, CLAP_EMBEDDED_HARDWARE_INPUT_STICK_L);
+        add(ring, CLAP_EMBEDDED_HARDWARE_KIND_LED_RING, CLAP_EMBEDDED_HARDWARE_OUTPUT_LED_STICK_L,
+            stick);
+        clap_embedded_hardware_detail_light_t d{};
+        d.color_model = CLAP_EMBEDDED_HARDWARE_COLOR_RGB;
+        d.pixel_count = pixels;
+        d.arc_start_deg = arcStart;
+        d.arc_sweep_deg = arcSweep;
+        lights.push_back({ring, d});
+    }
+
+    // moves an element to a panel of its own
+    void moveToPanel(clap_id element, clap_id panel)
+    {
+        if (std::find(panels.begin(), panels.end(), panel) == panels.end())
+            panels.push_back(panel);
+        for (auto &e : elements)
+            if (e.id == element)
+                e.panel_id = panel;
+    }
+
+    std::vector<const clap_embedded_hardware_element_info_t *> onPanel(clap_id panel) const
+    {
+        std::vector<const clap_embedded_hardware_element_info_t *> r;
+        for (auto &e : elements)
+            if (e.panel_id == panel)
+                r.push_back(&e);
+        return r;
     }
 
     // ids differ from the roles on purpose, so nothing passes by matching one for the other
@@ -160,25 +214,28 @@ struct FakeHost
                 std::strcpy(d->product, "Fake");
                 return true;
             },
-            [](const clap_host_t *, clap_id device) -> uint32_t { return device == kDeviceId; },
-            [](const clap_host_t *, clap_id device, uint32_t index,
+            [](const clap_host_t *h, clap_id device) -> uint32_t {
+                return device == kDeviceId ? (uint32_t)from(h)->panels.size() : 0u;
+            },
+            [](const clap_host_t *h, clap_id device, uint32_t index,
                clap_embedded_hardware_panel_info_t *p) {
-                if (device != kDeviceId || index != 0)
+                auto &panels = from(h)->panels;
+                if (device != kDeviceId || index >= panels.size())
                     return false;
                 *p = {};
-                p->id = kPanelId;
+                p->id = panels[index];
                 p->device_id = kDeviceId;
                 return true;
             },
             [](const clap_host_t *h, clap_id panel) {
-                return panel == kPanelId ? (uint32_t)from(h)->elements.size() : 0u;
+                return (uint32_t)from(h)->onPanel(panel).size();
             },
             [](const clap_host_t *h, clap_id panel, uint32_t index,
                clap_embedded_hardware_element_info_t *e) {
-                auto &els = from(h)->elements;
-                if (panel != kPanelId || index >= els.size())
+                auto els = from(h)->onPanel(panel);
+                if (index >= els.size())
                     return false;
-                *e = els[index];
+                *e = *els[index];
                 return true;
             },
             [](const clap_host_t *h, clap_id id, uint32_t type,
@@ -280,7 +337,7 @@ struct Plugin
     {
         plugin = sawfilter::createPlugin(&host.host);
         plugin->init(plugin);
-        impl = static_cast<sawfilter::SawFilter *>(plugin->plugin_data);
+        impl = sawfilter::SawFilter::from(plugin);
     }
     ~Plugin() { plugin->destroy(plugin); }
 
@@ -295,6 +352,8 @@ struct Plugin
         plugin->start_processing(plugin);
     }
 
+    uint64_t constantMask{0};
+
     // one block; the audio lands in left and right
     void process(uint32_t frames, Events &in, Events &out)
     {
@@ -304,6 +363,7 @@ struct Plugin
         clap_audio_buffer_t buf{};
         buf.data32 = chans;
         buf.channel_count = 2;
+        buf.constant_mask = ~0ull;
         clap_process_t p{};
         p.frames_count = frames;
         p.audio_outputs = &buf;
@@ -311,6 +371,7 @@ struct Plugin
         p.in_events = in.in();
         p.out_events = out.out();
         plugin->process(plugin, &p);
+        constantMask = buf.constant_mask;
     }
 };
 
@@ -334,6 +395,22 @@ inline clap_event_note_t noteEvent(uint16_t type, int16_t key, uint32_t time = 0
     ev.channel = 0;
     ev.key = key;
     ev.velocity = 1.0;
+    return ev;
+}
+
+inline clap_event_param_value_t paramEvent(clap_id id, double value, uint32_t time = 0)
+{
+    clap_event_param_value_t ev{};
+    ev.header.size = sizeof(ev);
+    ev.header.time = time;
+    ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    ev.header.type = CLAP_EVENT_PARAM_VALUE;
+    ev.param_id = id;
+    ev.note_id = -1;
+    ev.port_index = -1;
+    ev.channel = -1;
+    ev.key = -1;
+    ev.value = value;
     return ev;
 }
 

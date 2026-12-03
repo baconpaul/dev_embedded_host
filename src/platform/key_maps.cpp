@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "key_maps.h"
 
 namespace deh
@@ -146,6 +160,152 @@ KeyCode keyFromMacKeyCode(uint16_t keyCode)
     }
 }
 
+KeyCode keyFromX11Keycode(uint32_t keycode)
+{
+    if (keycode < 8)
+        return KeyCode::Unknown;
+    // linux input-event-codes.h numbers
+    switch (keycode - 8) {
+    case 1:
+        return KeyCode::Escape;
+    case 2:
+        return KeyCode::Digit1;
+    case 3:
+        return KeyCode::Digit2;
+    case 4:
+        return KeyCode::Digit3;
+    case 5:
+        return KeyCode::Digit4;
+    case 6:
+        return KeyCode::Digit5;
+    case 7:
+        return KeyCode::Digit6;
+    case 8:
+        return KeyCode::Digit7;
+    case 9:
+        return KeyCode::Digit8;
+    case 10:
+        return KeyCode::Digit9;
+    case 11:
+        return KeyCode::Digit0;
+    case 12:
+        return KeyCode::Minus;
+    case 13:
+        return KeyCode::Equal;
+    case 14:
+        return KeyCode::Backspace;
+    case 15:
+        return KeyCode::Tab;
+    case 16:
+        return KeyCode::Q;
+    case 17:
+        return KeyCode::W;
+    case 18:
+        return KeyCode::E;
+    case 19:
+        return KeyCode::R;
+    case 20:
+        return KeyCode::T;
+    case 21:
+        return KeyCode::Y;
+    case 22:
+        return KeyCode::U;
+    case 23:
+        return KeyCode::I;
+    case 24:
+        return KeyCode::O;
+    case 25:
+        return KeyCode::P;
+    case 26:
+        return KeyCode::LeftBracket;
+    case 27:
+        return KeyCode::RightBracket;
+    case 28:
+    case 96:
+        return KeyCode::Return;
+    case 30:
+        return KeyCode::A;
+    case 31:
+        return KeyCode::S;
+    case 32:
+        return KeyCode::D;
+    case 33:
+        return KeyCode::F;
+    case 34:
+        return KeyCode::G;
+    case 35:
+        return KeyCode::H;
+    case 36:
+        return KeyCode::J;
+    case 37:
+        return KeyCode::K;
+    case 38:
+        return KeyCode::L;
+    case 42:
+        return KeyCode::LeftShift;
+    case 43:
+        return KeyCode::Backslash;
+    case 44:
+        return KeyCode::Z;
+    case 45:
+        return KeyCode::X;
+    case 46:
+        return KeyCode::C;
+    case 47:
+        return KeyCode::V;
+    case 48:
+        return KeyCode::B;
+    case 49:
+        return KeyCode::N;
+    case 50:
+        return KeyCode::M;
+    case 51:
+        return KeyCode::Comma;
+    case 52:
+        return KeyCode::Period;
+    case 53:
+        return KeyCode::Slash;
+    case 54:
+        return KeyCode::RightShift;
+    case 57:
+        return KeyCode::Space;
+    case 59:
+        return KeyCode::F1;
+    case 60:
+        return KeyCode::F2;
+    case 61:
+        return KeyCode::F3;
+    case 62:
+        return KeyCode::F4;
+    case 63:
+        return KeyCode::F5;
+    case 64:
+        return KeyCode::F6;
+    case 65:
+        return KeyCode::F7;
+    case 66:
+        return KeyCode::F8;
+    case 67:
+        return KeyCode::F9;
+    case 68:
+        return KeyCode::F10;
+    case 87:
+        return KeyCode::F11;
+    case 88:
+        return KeyCode::F12;
+    case 103:
+        return KeyCode::Up;
+    case 105:
+        return KeyCode::Left;
+    case 106:
+        return KeyCode::Right;
+    case 108:
+        return KeyCode::Down;
+    default:
+        return KeyCode::Unknown;
+    }
+}
+
 KeyCode keyFromX11Keysym(uint32_t keysym)
 {
     if (keysym >= 'a' && keysym <= 'z')
@@ -154,7 +314,6 @@ KeyCode keyFromX11Keysym(uint32_t keysym)
         return (KeyCode)((uint32_t)KeyCode::A + keysym - 'A');
     if (keysym >= '0' && keysym <= '9')
         return (KeyCode)((uint32_t)KeyCode::Digit0 + keysym - '0');
-    // XK_F1 .. XK_F12
     if (keysym >= 0xffbe && keysym <= 0xffc9)
         return (KeyCode)((uint32_t)KeyCode::F1 + keysym - 0xffbe);
     switch (keysym) {

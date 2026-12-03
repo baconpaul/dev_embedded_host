@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "core/event_list.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -54,9 +68,14 @@ TEST_CASE("input event list rejects oversized events and fills up")
     REQUIRE_FALSE(l.push(&big.h));
 
     auto e = param(0, 1);
-    for (uint32_t i = 0; i < InputEventList::kCapacity; ++i)
+    for (uint32_t i = 0; i < InputEventList::kCapacity; ++i) {
+        REQUIRE_FALSE(l.full());
         REQUIRE(l.push(&e.header));
+    }
+    REQUIRE(l.full());
     REQUIRE_FALSE(l.push(&e.header));
+    l.clear();
+    REQUIRE_FALSE(l.full());
 }
 
 TEST_CASE("output event list hands events to its sink")

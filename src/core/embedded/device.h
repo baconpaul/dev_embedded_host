@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_CORE_EMBEDDED_DEVICE_H
 #define DEH_CORE_EMBEDDED_DEVICE_H
 
@@ -11,8 +25,7 @@
 namespace deh::embedded
 {
 
-// the emulated handheld's ids, one space for the device, its panels and elements, fixed
-// so a plugin may persist them
+// the emulated handheld's ids, one space for everything, fixed so a plugin may persist them
 namespace ids
 {
 constexpr clap_id kPanelMain = 1;
@@ -119,7 +132,9 @@ Device makeHandheld(uint32_t screenWidth = 640, uint32_t screenHeight = 480);
 constexpr const char *kDefaultHousingColor = "#1e1f23";
 
 // "#rrggbb", case insensitive
-bool parseHexColor(const std::string &s);
+bool isHexColor(const std::string &s);
+// the arc_sweep_deg of a ring of evenly spaced pixels all the way round
+double fullRingSweep(uint32_t pixels);
 
 // where one input is now: what a RESET replays and get_input_state answers
 struct InputState

@@ -1,7 +1,23 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "presets.h"
+#include "util.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -18,7 +34,9 @@ namespace fs = std::filesystem;
 namespace
 {
 constexpr size_t kMaxErrors = 200;
-constexpr const char *kCacheMagic = "deh-presets 1";
+constexpr const char *kCacheMagic = "deh-presets 2";
+// a file cut at a line boundary would otherwise parse
+constexpr const char *kCacheEnd = "end";
 
 std::string str(const char *s)
 {
@@ -171,7 +189,7 @@ bool beginPreset(const clap_preset_discovery_metadata_receiver_t *r, const char 
         p.name = fs::path(c->base).filename().string();
     else
         p.name = p.loadKey;
-    // an empty key is how some providers say "not a container", though the header asks for null
+    // some providers send an empty key where the header asks for null
     bool container = p.hasLoadKey && !p.loadKey.empty();
     if (p.kind == CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN)
         p.path = p.name.find('/') != std::string::npos || !container ? p.name : p.loadKey;
@@ -249,13 +267,6 @@ void fileTimes(const std::string &file, uint64_t &created, uint64_t &modified)
 #endif
 }
 
-std::string lower(std::string s)
-{
-    for (auto &ch : s)
-        ch = (char)std::tolower((unsigned char)ch);
-    return s;
-}
-
 bool matches(const fs::path &file, const std::vector<std::string> &extensions)
 {
     if (extensions.empty())
@@ -329,13 +340,15 @@ void crawl(const clap_preset_discovery_provider_t *provider, const Location &loc
         auto opts = fs::directory_options::skip_permission_denied;
         for (fs::recursive_directory_iterator it(root, opts, ec), end; !ec && it != end;
              it.increment(ec)) {
+            // a dangling symlink fails only its own entry
+            std::error_code entryEc;
             auto name = it->path().filename().string();
             if (!name.empty() && name[0] == '.') {
-                if (it->is_directory(ec))
+                if (it->is_directory(entryEc))
                     it.disable_recursion_pending();
                 continue;
             }
-            if (it->is_regular_file(ec) && matches(it->path(), extensions))
+            if (it->is_regular_file(entryEc) && matches(it->path(), extensions))
                 files.push_back(it->path());
         }
         if (ec)
@@ -433,11 +446,13 @@ void line(std::ostringstream &os, std::initializer_list<std::string> parts)
 
 bool toU64(const std::string &s, uint64_t &out)
 {
-    if (s.empty())
+    // strtoull takes a sign or leading space and saturates on overflow
+    if (s.empty() || !std::isdigit((unsigned char)s[0]))
         return false;
     char *end = nullptr;
+    errno = 0;
     out = std::strtoull(s.c_str(), &end, 10);
-    return end && !*end;
+    return end && !*end && errno != ERANGE;
 }
 
 bool toU32(const std::string &s, uint32_t &out)
@@ -469,8 +484,11 @@ Index scan(const clap_preset_discovery_factory_t *factory, const std::string &pl
     ix.pluginId = pluginId;
     ix.pluginVersion = pluginVersion;
     ix.scannedAt = (uint64_t)std::time(nullptr);
-    if (!factory)
+    if (!factory || !factory->count || !factory->get_descriptor || !factory->create) {
+        if (factory)
+            addError(ix, "the preset discovery factory has a null function");
         return ix;
+    }
     uint32_t count = factory->count(factory);
     for (uint32_t i = 0; i < count && !ix.cancelled; ++i) {
         auto *desc = factory->get_descriptor(factory, i);
@@ -496,6 +514,13 @@ Index scan(const clap_preset_discovery_factory_t *factory, const std::string &pl
             ix.providers.push_back(std::move(prov));
             continue;
         }
+        if (!provider->init || !provider->destroy || !provider->get_metadata) {
+            addError(ix, prov.id + ": the provider has a null function");
+            if (provider->destroy)
+                provider->destroy(provider);
+            ix.providers.push_back(std::move(prov));
+            continue;
+        }
         size_t firstLocation = ix.locations.size(), firstFiletype = ix.filetypes.size();
         prov.initialised = provider->init(provider);
         if (!prov.initialised) {
@@ -505,7 +530,7 @@ Index scan(const clap_preset_discovery_factory_t *factory, const std::string &pl
             for (size_t f = firstFiletype; f < ix.filetypes.size(); ++f)
                 extensions.push_back(ix.filetypes[f].extension);
             for (size_t l = firstLocation; l < ix.locations.size() && !ix.cancelled; ++l) {
-                // a copy, as the crawl appends to the index
+                // a copy, as a provider may still declare locations while it is crawled
                 Location loc = ix.locations[l];
                 crawl(provider, loc, extensions, pluginId, ix, progress);
             }
@@ -621,6 +646,7 @@ std::string serialise(const Index &ix)
         for (auto &id : p.pluginIds)
             line(os, {"pluginid", id});
     }
+    os << kCacheEnd << '\n';
     return os.str();
 }
 
@@ -638,10 +664,17 @@ bool parse(const std::string &text, Index &out, std::string &err)
         err = "line " + std::to_string(lineNo) + ": " + why;
         return false;
     };
+    bool ended = false;
     while (std::getline(is, l)) {
         ++lineNo;
         if (l.empty())
             continue;
+        if (ended)
+            return bad("after the end");
+        if (l == kCacheEnd) {
+            ended = true;
+            continue;
+        }
         auto f = fields(l);
         auto &k = f[0];
         auto need = [&](size_t n) { return f.size() == n; };
@@ -699,6 +732,10 @@ bool parse(const std::string &text, Index &out, std::string &err)
             return bad("unexpected '" + k + "'");
         }
     }
+    if (!ended) {
+        err = "truncated";
+        return false;
+    }
     return true;
 }
 
@@ -739,12 +776,15 @@ bool saveCache(const std::string &dir, const Index &index, std::string &err)
         os << serialise(index);
         if (!os) {
             err = tmp + ": could not write";
+            os.close();
+            fs::remove(tmp, ec);
             return false;
         }
     }
     fs::rename(tmp, file, ec);
     if (ec) {
         err = file + ": " + ec.message();
+        fs::remove(tmp, ec);
         return false;
     }
     return true;

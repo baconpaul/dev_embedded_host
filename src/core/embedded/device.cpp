@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "device.h"
 
 #include <cctype>
@@ -473,7 +487,12 @@ const clap_embedded_hardware_detail_display_t *Device::display(size_t index) con
     return &details[index].display;
 }
 
-bool parseHexColor(const std::string &s)
+double fullRingSweep(uint32_t pixels)
+{
+    return pixels ? 360.0 * (pixels - 1) / pixels : 0.0;
+}
+
+bool isHexColor(const std::string &s)
 {
     if (s.size() != 7 || s[0] != '#')
         return false;
@@ -546,7 +565,7 @@ Device makeHandheld(uint32_t screenWidth, uint32_t screenHeight)
 
     // a thumb stick under the d-pad and under the face buttons, each with a click and a lit ring
     auto stick = [&](clap_id id, clap_id click, clap_id ring, uint32_t role, uint32_t clickRole,
-                     double x) {
+                     uint32_t ringRole, double x) {
         auto s = makeElement(id, kPanelMain, CLAP_EMBEDDED_HARDWARE_KIND_STICK, role,
                              {x, 46, 14, 14, kRound});
         s.flags = CLAP_EMBEDDED_HARDWARE_FLAG_PUSHABLE;
@@ -555,15 +574,17 @@ Device makeHandheld(uint32_t screenWidth, uint32_t screenHeight)
         auto c = button(click, kPanelMain, clickRole, {x, 46, 14, 14, kRound});
         c.parent_id = id;
         els.push_back(c);
-        auto r = makeElement(ring, kPanelMain, CLAP_EMBEDDED_HARDWARE_KIND_LED_RING,
-                             CLAP_EMBEDDED_HARDWARE_NO_ROLE, {x, 46, 20, 20, kRound});
+        auto r = makeElement(ring, kPanelMain, CLAP_EMBEDDED_HARDWARE_KIND_LED_RING, ringRole,
+                             {x, 46, 20, 20, kRound});
         r.parent_id = id;
         els.push_back(r);
     };
     stick(kStickL, kStickLClick, kStickLRing, CLAP_EMBEDDED_HARDWARE_INPUT_STICK_L,
-          CLAP_EMBEDDED_HARDWARE_INPUT_STICK_L_CLICK, 20);
+          CLAP_EMBEDDED_HARDWARE_INPUT_STICK_L_CLICK, CLAP_EMBEDDED_HARDWARE_OUTPUT_LED_STICK_L,
+          20);
     stick(kStickR, kStickRClick, kStickRRing, CLAP_EMBEDDED_HARDWARE_INPUT_STICK_R,
-          CLAP_EMBEDDED_HARDWARE_INPUT_STICK_R_CLICK, 130);
+          CLAP_EMBEDDED_HARDWARE_INPUT_STICK_R_CLICK, CLAP_EMBEDDED_HARDWARE_OUTPUT_LED_STICK_R,
+          130);
 
     auto system = [&](clap_id id, uint32_t role, double x, const char *label) {
         auto e = button(id, kPanelMain, role, {x, 65, 8.5, 5, kRect}, label,
@@ -625,7 +646,7 @@ Device makeHandheld(uint32_t screenWidth, uint32_t screenHeight)
     for (auto id : {kStickLRing, kStickRRing}) {
         auto &ring = light(id, 1);
         ring.arc_start_deg = 0;
-        ring.arc_sweep_deg = 360;
+        ring.arc_sweep_deg = fullRingSweep(ring.pixel_count);
     }
     light(kStatusLed, 1);
     auto &screen = present(of(kScreen).display, CLAP_EMBEDDED_HARDWARE_DETAIL_DISPLAY);

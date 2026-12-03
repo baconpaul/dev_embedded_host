@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "midi.h"
 
 #include <cstring>
@@ -39,6 +53,20 @@ bool makeMidiEvent(const uint8_t *bytes, size_t len, uint32_t frame, MidiEvent &
     return true;
 }
 
+uint32_t umpWordCount(uint32_t firstWord)
+{
+    static const uint8_t sizes[16] = {1, 1, 1, 2, 2, 4, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4};
+    return sizes[firstWord >> 28];
+}
+
+bool umpToMidiEvent(uint32_t firstWord, MidiEvent &out)
+{
+    if (firstWord >> 28 != 0x2)
+        return false;
+    uint8_t bytes[3] = {(uint8_t)(firstWord >> 16), (uint8_t)(firstWord >> 8), (uint8_t)firstWord};
+    return makeMidiEvent(bytes, 3, 0, out);
+}
+
 NoteDialect chooseNoteDialect(uint32_t supported, uint32_t preferred)
 {
     if (preferred == CLAP_NOTE_DIALECT_CLAP && (supported & CLAP_NOTE_DIALECT_CLAP))
@@ -52,7 +80,8 @@ NoteDialect chooseNoteDialect(uint32_t supported, uint32_t preferred)
     return NoteDialect::None;
 }
 
-bool midiToClap(const MidiEvent &m, uint16_t port, NoteDialect dialect, ClapEventStorage &out)
+bool midiToClap(const MidiEvent &m, uint16_t port, NoteDialect dialect, uint32_t supported,
+                ClapEventStorage &out)
 {
     if (dialect == NoteDialect::None || m.size == 0 || midiChannelMessageSize(m.data[0]) != m.size)
         return false;
@@ -60,6 +89,7 @@ bool midiToClap(const MidiEvent &m, uint16_t port, NoteDialect dialect, ClapEven
     std::memset(&out, 0, sizeof(out));
     uint8_t kind = m.data[0] & 0xF0;
     uint8_t channel = m.data[0] & 0x0F;
+    bool takesMidi = dialect == NoteDialect::Midi || (supported & CLAP_NOTE_DIALECT_MIDI);
 
     if (dialect == NoteDialect::Clap && (kind == 0x80 || kind == 0x90)) {
         bool on = kind == 0x90 && m.data[2] > 0;
@@ -74,6 +104,26 @@ bool midiToClap(const MidiEvent &m, uint16_t port, NoteDialect dialect, ClapEven
         n.channel = (int16_t)channel;
         n.key = (int16_t)m.data[1];
         n.velocity = m.data[2] / 127.0;
+        return true;
+    }
+
+    if (!takesMidi) {
+        if (kind != 0xA0 && kind != 0xD0)
+            return false;
+        // channel pressure reaches every voice on the channel through the key wildcard
+        bool poly = kind == 0xA0;
+        auto &x = out.expression;
+        x.header.size = sizeof(clap_event_note_expression_t);
+        x.header.time = m.frame;
+        x.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+        x.header.type = CLAP_EVENT_NOTE_EXPRESSION;
+        x.header.flags = CLAP_EVENT_IS_LIVE;
+        x.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE;
+        x.note_id = -1;
+        x.port_index = (int16_t)port;
+        x.channel = (int16_t)channel;
+        x.key = poly ? (int16_t)m.data[1] : (int16_t)-1;
+        x.value = (poly ? m.data[2] : m.data[1]) / 127.0;
         return true;
     }
 

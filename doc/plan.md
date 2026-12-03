@@ -2,7 +2,7 @@
 
 Phases of the first build, with what each delivers and how it is checked. Each
 phase ends with a build and the tests on the platforms it touches, then a commit (or a
-few). Choices referenced as D1..D13 are in `decisions.md`.
+few). Choices referenced as D1..D15 are in `decisions.md`.
 
 ## Phase 0: decisions and plan
 
@@ -69,32 +69,55 @@ That ends the first phase of work.
 
 ## Test inventory
 
+From `tests/` and `tests/CMakeLists.txt`. The unit tests are two Catch2 binaries:
+`deh_tests` links the host's and the plugin's code, `deh_host_tests` loads the built
+`saw_filter.clap` the way the host does. ctest lists each of their cases on its own
+(`unit: ...`, `host: ...`, through `catch_discover_tests`), with a 120 s timeout; the
+runs of the binary have 30 s.
+
 | test | kind | platforms |
 |---|---|---|
-| header compile + struct layout | unit | both |
-| SPSC queue, event list | unit | both |
-| MIDI bytes to CLAP events | unit | both |
-| argument parsing | unit | both |
+| header compile + struct layout, in C and C++ (`header_test`, `header_check.c`) | unit | both |
+| SPSC queue, byte queue and triple buffer (also across two threads), event list | unit | both |
+| MIDI bytes and CoreMIDI UMP words to CLAP events | unit | both |
+| argument parsing (`options_test`) | unit | both |
+| key tables: mac and X11 keycodes by position, X11 keysyms | unit | both |
+| poll main loop: timers, posted work, fds | unit | both |
 | canvas primitives and font | unit (pixel probes) | both |
-| saw filter DSP: sound, cutoff, state | unit | both |
-| device model: unique ids, legal roles, parents | unit | both |
-| embedded routing, opt-in gate, RESET/FOCUS replay | unit with a fake plugin | both |
-| handheld and remote views render | unit (pixel probes) | both |
+| plugin instance: timers, null functions, port caps, block splitting, MIDI frames, a session on a real audio thread | unit with fake plugins | both |
+| saw filter: a held note sounds, a lower cutoff is darker, release, voice stealing, resonance below full scale, state, params, ParamSync across two threads, display and gui render (`saw_filter_test`) | unit on the plugin's code | both |
+| saw filter's embedded side: routing, lights, rumble, pixels/2 damage (`saw_filter_embedded_test`) | unit with a fake host | both |
+| device model: one id space, legal roles, parents, details | unit | both |
+| embedded host: opt-in gate, routing, RESET/FOCUS replay, menu, outputs, displays, damage, suspend, clock | unit with a fake plugin | both |
+| validate: a good plugin passes, misbehaviour is found | unit with fake plugins | both |
+| presets: scan, cache (truncated or malformed files refused), tree, browser render | unit | both |
+| handheld and remote controls views render and take input | unit (pixel probes) | both |
+| clap gui view: teardown after the plugin's closed callback, the floating placeholder | unit with fakes | both |
+| remote view, embedded host and handheld on the real saw_filter.clap (`deh_host_tests`) | unit, loads the bundle | both |
+| JACK port picking | unit | Linux only |
 | `--print` / `--validate` on saw_filter | integration (ctest runs the binary) | both |
-| offline render: note sounds, cutoff darkens | integration | both |
+| each view and `--all` on saw_filter, `--run-for 2` | integration, opens windows | both; skip without a display (the host exits 77) |
+| `--list`, `--print`, `--validate`, `--print-presets`, `--presets`, `--embeddedgui` on an installed plugin (`DEH_TEST_PLUGIN`, Six Sines or Surge XT by default) | integration | both; skip when it is not installed, and the window ones without a display |
 | windows open, gui embeds, keys play | manual checklist | both |
+
+The offline render the plan first had as an integration test, a note sounds and a lower
+cutoff is darker, is covered by the unit tests in `saw_filter_test.cpp` instead.
 
 ## Manual checklist
 
 1. `--clapgui` with Six Sines (mac) shows its gui; resizing follows; MIDI plays.
-2. `--all` with saw_filter: three windows; turning a knob in the plugin gui moves the
-   remote control; the handheld screen shows the change.
-3. handheld: arrows select params, face buttons play, MENU overlay pauses input and
-   resumes, START rumbles.
+2. `--all` with saw_filter: four windows; turning a knob in the plugin gui moves the
+   remote control; the handheld screen shows the change; the preset browser says the
+   plugin has no preset discovery factory.
+3. handheld: arrows select params, face buttons play, MENU opens the overlay and takes
+   the panel, Resume gives it back, Suspend device and F5 put it to sleep and wake it,
+   START rumbles and the case shakes.
 4. handheld: on a Retina screen the case, buttons and prints are smooth and the screen's
    pixels are sharp blocks; dragging the left stick while a note plays bends and sweeps
    it, and both sticks show on the plugin's screen.
-5. same on the VM over `DISPLAY=:0`.
+5. `--presets` with a plugin which offers preset discovery: Scan finds its presets, a double
+   click loads one, and loading one from the plugin's own browser moves the selection.
+6. same on the VM over `DISPLAY=:0`.
 
 ## Agents
 

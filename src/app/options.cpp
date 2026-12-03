@@ -1,8 +1,25 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "options.h"
 
 #include "core/embedded/device.h"
 
 #include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 namespace deh
@@ -17,7 +34,7 @@ bool parseDouble(const std::string &s, double &out)
     char *end = nullptr;
     errno = 0;
     double v = std::strtod(s.c_str(), &end);
-    if (errno || !end || *end)
+    if (errno || !end || *end || !std::isfinite(v))
         return false;
     out = v;
     return true;
@@ -35,6 +52,9 @@ bool parseUint(const std::string &s, uint32_t &out)
     out = (uint32_t)v;
     return true;
 }
+// the loop's timer takes whole milliseconds in a uint32_t
+constexpr double kMaxRunFor = UINT32_MAX / 1000.0;
+constexpr double kMinRunFor = 0.001;
 } // namespace
 
 std::string usageText()
@@ -70,10 +90,25 @@ std::string expandHome(const std::string &path, const char *home)
     return path;
 }
 
+std::string audioRequestNote(const Options &o, double sampleRate, uint32_t blockSize)
+{
+    std::string asked;
+    char buf[64];
+    if (o.sampleRateGiven && sampleRate != o.sampleRate) {
+        std::snprintf(buf, sizeof(buf), "%g Hz", o.sampleRate);
+        asked = buf;
+    }
+    if (o.blockSizeGiven && blockSize != o.blockSize)
+        asked += (asked.empty() ? "block " : ", block ") + std::to_string(o.blockSize);
+    return asked.empty() ? asked : "asked for " + asked;
+}
+
 bool parseOptions(const std::vector<std::string> &args, Options &o, std::string &err)
 {
     o = Options{};
     std::vector<std::string> positional;
+    // the last of each kind given, to name in a conflict
+    std::string printFlag, viewFlag;
 
     for (size_t i = 0; i < args.size(); ++i) {
         std::string a = args[i];
@@ -115,39 +150,48 @@ bool parseOptions(const std::vector<std::string> &args, Options &o, std::string 
             if (!noValue())
                 return false;
             o.list = true;
+            printFlag = a;
         } else if (a == "--print") {
             if (!noValue())
                 return false;
             o.print = true;
+            printFlag = a;
         } else if (a == "--validate") {
             if (!noValue())
                 return false;
             o.validate = true;
             o.print = true;
+            printFlag = a;
         } else if (a == "--clapgui") {
             if (!noValue())
                 return false;
             o.clapGui = true;
+            viewFlag = a;
         } else if (a == "--embeddedgui") {
             if (!noValue())
                 return false;
             o.embeddedGui = true;
+            viewFlag = a;
         } else if (a == "--remotecontrols") {
             if (!noValue())
                 return false;
             o.remoteControls = true;
+            viewFlag = a;
         } else if (a == "--print-presets") {
             if (!noValue())
                 return false;
             o.printPresets = true;
+            printFlag = a;
         } else if (a == "--presets") {
             if (!noValue())
                 return false;
             o.presets = true;
+            viewFlag = a;
         } else if (a == "--all") {
             if (!noValue())
                 return false;
             o.clapGui = o.embeddedGui = o.remoteControls = o.presets = true;
+            viewFlag = a;
         } else if (a == "--plugin-id") {
             if (!takeValue(o.pluginId))
                 return false;
@@ -175,6 +219,7 @@ bool parseOptions(const std::vector<std::string> &args, Options &o, std::string 
                 err = "--sample-rate must be a number from 8000 to 384000";
                 return false;
             }
+            o.sampleRateGiven = true;
         } else if (a == "--block-size") {
             std::string v;
             if (!takeValue(v))
@@ -183,6 +228,7 @@ bool parseOptions(const std::vector<std::string> &args, Options &o, std::string 
                 err = "--block-size must be an integer from 1 to 8192";
                 return false;
             }
+            o.blockSizeGiven = true;
         } else if (a == "--midi-in") {
             if (!takeValue(o.midiIn))
                 return false;
@@ -207,7 +253,7 @@ bool parseOptions(const std::vector<std::string> &args, Options &o, std::string 
         } else if (a == "--housing-color") {
             if (!takeValue(o.housingColor))
                 return false;
-            if (!embedded::parseHexColor(o.housingColor)) {
+            if (!embedded::isHexColor(o.housingColor)) {
                 err = "--housing-color must look like #c9cbd1";
                 return false;
             }
@@ -215,8 +261,9 @@ bool parseOptions(const std::vector<std::string> &args, Options &o, std::string 
             std::string v;
             if (!takeValue(v))
                 return false;
-            if (!parseDouble(v, o.runForSeconds) || o.runForSeconds <= 0) {
-                err = "--run-for must be a positive number of seconds";
+            if (!parseDouble(v, o.runForSeconds) || o.runForSeconds < kMinRunFor ||
+                o.runForSeconds > kMaxRunFor) {
+                err = "--run-for must be a number of seconds from 0.001 to 4294967";
                 return false;
             }
         } else if (a.size() > 1 && a[0] == '-') {
@@ -238,6 +285,10 @@ bool parseOptions(const std::vector<std::string> &args, Options &o, std::string 
         return false;
     }
     o.pluginPath = positional[0];
+    if (!printFlag.empty() && !viewFlag.empty()) {
+        err = printFlag + " prints and exits, so it cannot open " + viewFlag;
+        return false;
+    }
     if (!o.list && !o.print && !o.printPresets && !o.clapGui && !o.embeddedGui &&
         !o.remoteControls && !o.presets)
         o.clapGui = true;

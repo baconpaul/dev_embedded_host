@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "render.h"
 
 #include <algorithm>
@@ -61,6 +75,43 @@ bool isBlack(int key)
     return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
 }
 
+// the 320x240 layout, scaled by whole steps and centred
+struct Grid
+{
+    int u, ox, oy;
+    Rect operator()(int x, int y, int w, int h) const
+    {
+        return {ox + x * u, oy + y * u, w * u, h * u};
+    }
+};
+
+Grid gridFor(int width, int height)
+{
+    int u = std::max(1, std::min(width / 320, height / 240));
+    return {u, (width - 320 * u) / 2, (height - 240 * u) / 2};
+}
+
+Rect regionRect(const Grid &R, int region, bool sticks)
+{
+    if (region >= kRegionFirstRow && region < kRegionScope)
+        return R(6, 20 + (region - kRegionFirstRow) * 25, 308, 23);
+    switch (region) {
+    case kRegionHeader:
+        return R(0, 0, 320, 20);
+    case kRegionScope:
+        // with sticks, the scope makes room for a pad showing each
+        return R(6, 122, sticks ? 206 : 282, 72);
+    case kRegionSticks:
+        return sticks ? R(214, 122, 76, 72) : Rect{};
+    case kRegionMeter:
+        return R(294, 122, 20, 72);
+    case kRegionKeys:
+        return R(6, 200, 308, 34);
+    default:
+        return {};
+    }
+}
+
 void drawKeyboard(Canvas &c, const Rect &r, int lowKey, int octaves,
                   const std::array<uint64_t, 2> &held)
 {
@@ -106,88 +157,150 @@ const char *noteName(int key, char *buf, size_t size)
     return buf;
 }
 
-void renderDisplay(Canvas &c, const DisplayState &s)
+namespace
 {
-    c.resetClip();
-    c.fill(kBackground);
-    int u = std::max(1, std::min(c.width() / 320, c.height() / 240));
-    int ox = (c.width() - 320 * u) / 2, oy = (c.height() - 240 * u) / 2;
-    auto R = [&](int x, int y, int w, int h) { return Rect{ox + x * u, oy + y * u, w * u, h * u}; };
-
-    c.text(R(8, 6, 200, 8), "SAW FILTER", kText, u, Align::Start, Align::Start);
+void drawHeader(Canvas &c, const Grid &R, const DisplayState &s)
+{
+    c.text(R(8, 6, 200, 8), "SAW FILTER", kText, R.u, Align::Start, Align::Start);
     char octave[16];
     std::snprintf(octave, sizeof(octave), "OCT %+d", s.octave);
-    c.text(R(8, 6, 304, 8), octave, kDim, u, Align::End, Align::Start);
+    c.text(R(8, 6, 304, 8), octave, kDim, R.u, Align::End, Align::Start);
+}
 
-    for (int i = 0; i < kNumParams; ++i) {
-        int y = 20 + i * 25;
-        auto row = R(6, y, 308, 23);
-        bool sel = i == s.selected;
-        auto colour = paramColour(i);
-        if (sel) {
-            c.fillRoundRect(row, 3 * u, kSelected);
-            c.strokeRoundRect(row, 3 * u, colour, u);
-        }
-        c.text(R(12, y + 4, 200, 8), kParams[(size_t)i].name, sel ? kText : kDim, u, Align::Start,
-               Align::Start);
-        auto value = formatValue(kParams[(size_t)i].id, s.values[(size_t)i]);
-        c.text(R(12, y + 4, 296, 8), value, sel ? colour : kDim, u, Align::End, Align::Start);
-        auto bar = R(12, y + 15, 296, 4);
-        c.fillRect(bar, kTrack);
-        int filled = (int)std::lround(bar.w * toNormalised(i, s.values[(size_t)i]));
-        c.fillRect({bar.x, bar.y, filled, bar.h}, sel ? colour : deh::mix(colour, kTrack, 110));
+void drawRow(Canvas &c, const Grid &R, const DisplayState &s, int i)
+{
+    int u = R.u;
+    int y = 20 + i * 25;
+    auto row = R(6, y, 308, 23);
+    bool sel = i == s.selected;
+    auto colour = paramColour(i);
+    if (sel) {
+        c.fillRoundRect(row, 3 * u, kSelected);
+        c.strokeRoundRect(row, 3 * u, colour, u);
     }
+    c.text(R(12, y + 4, 200, 8), kParams[(size_t)i].name, sel ? kText : kDim, u, Align::Start,
+           Align::Start);
+    auto value = formatValue(kParams[(size_t)i].id, s.values[(size_t)i]);
+    c.text(R(12, y + 4, 296, 8), value, sel ? colour : kDim, u, Align::End, Align::Start);
+    auto bar = R(12, y + 15, 296, 4);
+    c.fillRect(bar, kTrack);
+    int filled = (int)std::lround(bar.w * toNormalised(i, s.values[(size_t)i]));
+    c.fillRect({bar.x, bar.y, filled, bar.h}, sel ? colour : deh::mix(colour, kTrack, 110));
+}
 
-    // with sticks, the scope makes room for a pad showing each
-    auto scope = R(6, 122, s.sticks ? 206 : 282, 72);
-    if (s.sticks) {
-        auto pad = [&](int x, const char *name, const std::array<float, 2> &v) {
-            c.text(R(x, 126, 34, 8), name, kDim, u);
-            auto r = R(x, 138, 34, 34);
-            c.fillRect(r, kPanel);
-            int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
-            c.hline(r.x, r.right() - 1, cy, kTrack);
-            c.vline(cx, r.y, r.bottom() - 1, kTrack);
-            bool moved = v[0] != 0 || v[1] != 0;
-            int reach = r.w / 2 - 3 * u;
-            int px = cx + (int)std::lround(std::clamp(v[0], -1.f, 1.f) * reach);
-            int py = cy - (int)std::lround(std::clamp(v[1], -1.f, 1.f) * reach);
-            c.fillRect({px - 2 * u, py - 2 * u, 4 * u, 4 * u}, moved ? kScope : kDim);
-        };
-        pad(216, "L", s.stickL);
-        pad(254, "R", s.stickR);
-    }
+void drawScope(Canvas &c, const Grid &R, const DisplayState &s)
+{
+    int u = R.u;
+    auto scope = regionRect(R, kRegionScope, s.sticks);
     c.fillRect(scope, kPanel);
-    {
-        deh::ClipScope clip(c, scope);
-        int mid = scope.y + scope.h / 2;
-        c.hline(scope.x, scope.right() - 1, mid, kTrack);
-        int amp = scope.h / 2 - 2 * u;
-        int px = 0, py = 0;
-        for (int x = 0; x < scope.w; ++x) {
-            float v = std::clamp(s.scope[(size_t)(x * kScopeSamples / scope.w)], -1.f, 1.f);
-            int y = mid - (int)std::lround(v * amp);
-            if (x > 0)
-                c.line(scope.x + px, py, scope.x + x, y, kScope, u);
-            px = x;
-            py = y;
-        }
-        std::string names;
-        char buf[8];
-        for (int k = 0; k < 128 && names.size() < 40; ++k)
-            if (isHeld(s.held, k))
-                names += std::string(names.empty() ? "" : " ") + noteName(k, buf, sizeof(buf));
-        c.text(scope.x + 4 * u, scope.y + 4 * u, names.empty() ? "-" : names, kHeld, u);
+    int mid = scope.y + scope.h / 2;
+    c.hline(scope.x, scope.right() - 1, mid, kTrack);
+    int amp = scope.h / 2 - 2 * u;
+    int px = 0, py = 0;
+    for (int x = 0; x < scope.w; ++x) {
+        float v = std::clamp(s.scope[(size_t)(x * kScopeSamples / scope.w)], -1.f, 1.f);
+        int y = mid - (int)std::lround(v * amp);
+        if (x > 0)
+            c.line(scope.x + px, py, scope.x + x, y, kScope, u);
+        px = x;
+        py = y;
     }
+    std::string names;
+    char buf[8];
+    for (int k = 0; k < 128 && names.size() < 40; ++k)
+        if (isHeld(s.held, k))
+            names += std::string(names.empty() ? "" : " ") + noteName(k, buf, sizeof(buf));
+    c.text(scope.x + 4 * u, scope.y + 4 * u, names.empty() ? "-" : names, kHeld, u);
+}
 
-    auto meter = R(294, 122, 20, 72);
+void drawSticks(Canvas &c, const Grid &R, const DisplayState &s)
+{
+    int u = R.u;
+    auto pad = [&](int x, const char *name, const std::array<float, 2> &v) {
+        c.text(R(x, 126, 34, 8), name, kDim, u);
+        auto r = R(x, 138, 34, 34);
+        c.fillRect(r, kPanel);
+        int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+        c.hline(r.x, r.right() - 1, cy, kTrack);
+        c.vline(cx, r.y, r.bottom() - 1, kTrack);
+        bool moved = v[0] != 0 || v[1] != 0;
+        int reach = r.w / 2 - 3 * u;
+        int px = cx + (int)std::lround(std::clamp(v[0], -1.f, 1.f) * reach);
+        int py = cy - (int)std::lround(std::clamp(v[1], -1.f, 1.f) * reach);
+        c.fillRect({px - 2 * u, py - 2 * u, 4 * u, 4 * u}, moved ? kScope : kDim);
+    };
+    pad(216, "L", s.stickL);
+    pad(254, "R", s.stickR);
+}
+
+void drawMeter(Canvas &c, const Grid &R, const DisplayState &s)
+{
+    int u = R.u;
+    auto meter = regionRect(R, kRegionMeter, s.sticks);
     c.fillRect(meter, kPanel);
     float n = levelNormalised(s.level);
     int h = (int)std::lround((meter.h - 4 * u) * n);
     c.fillRect({meter.x + 3 * u, meter.bottom() - 2 * u - h, meter.w - 6 * u, h}, levelColour(n));
+}
 
+void drawKeys(Canvas &c, const Grid &R, const DisplayState &s)
+{
     int low = std::clamp(48 + 12 * s.octave - 12, 0, 127 - 36);
-    drawKeyboard(c, R(6, 200, 308, 34), low, 3, s.held);
+    drawKeyboard(c, regionRect(R, kRegionKeys, s.sticks), low, 3, s.held);
+}
+} // namespace
+
+Rect displayRegion(int width, int height, int region, bool sticks)
+{
+    return regionRect(gridFor(width, height), region, sticks).intersect({0, 0, width, height});
+}
+
+uint32_t changedRegions(const DisplayState &a, const DisplayState &b)
+{
+    if (a.sticks != b.sticks)
+        return kAllRegions;
+    uint32_t r = 0;
+    auto mark = [&r](int region, bool changed) {
+        if (changed)
+            r |= 1u << region;
+    };
+    mark(kRegionHeader, a.octave != b.octave);
+    for (int i = 0; i < kNumParams; ++i)
+        mark(kRegionFirstRow + i,
+             a.values[(size_t)i] != b.values[(size_t)i] || (a.selected == i) != (b.selected == i));
+    mark(kRegionScope, a.scope != b.scope || a.held != b.held);
+    mark(kRegionSticks, a.sticks && (a.stickL != b.stickL || a.stickR != b.stickR));
+    mark(kRegionMeter, a.level != b.level);
+    mark(kRegionKeys, a.held != b.held || a.octave != b.octave);
+    return r;
+}
+
+void renderDisplay(Canvas &c, const DisplayState &s, uint32_t regions)
+{
+    auto R = gridFor(c.width(), c.height());
+    c.resetClip();
+    if (regions == kAllRegions)
+        c.fill(kBackground);
+    for (int region = 0; region < kRegionCount; ++region) {
+        auto r = regionRect(R, region, s.sticks);
+        if (!(regions & (1u << region)) || r.empty())
+            continue;
+        deh::ClipScope clip(c, r);
+        if (regions != kAllRegions)
+            c.fillRect(r, kBackground);
+        if (region == kRegionHeader)
+            drawHeader(c, R, s);
+        else if (region < kRegionScope)
+            drawRow(c, R, s, region - kRegionFirstRow);
+        else if (region == kRegionScope)
+            drawScope(c, R, s);
+        else if (region == kRegionSticks)
+            drawSticks(c, R, s);
+        else if (region == kRegionMeter)
+            drawMeter(c, R, s);
+        else
+            drawKeys(c, R, s);
+    }
 }
 
 Rect guiKnobRect(int index)

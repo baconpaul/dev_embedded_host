@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "app/options.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -141,10 +155,55 @@ TEST_CASE("a leading tilde expands to home")
     REQUIRE(expandHome("~/x.clap", nullptr) == "~/x.clap");
 }
 
-TEST_CASE("--housing-color takes a #rrggbb colour")
+TEST_CASE("the --housing-color option takes a #rrggbb colour")
 {
     REQUIRE(ok({"--housing-color", "#102030", "p.clap"}).housingColor == "#102030");
     REQUIRE(ok({"p.clap"}).housingColor.empty());
     REQUIRE(fails({"--housing-color", "red", "p.clap"}).find("#") != std::string::npos);
     fails({"--housing-color", "#12345", "p.clap"});
+}
+
+TEST_CASE("numbers must be finite and the run time must fit the loop's timer")
+{
+    for (auto *bad : {"nan", "inf", "-inf", "infinity", "NAN"}) {
+        INFO(bad);
+        fails({"--sample-rate", bad, "p.clap"});
+        fails({"--run-for", bad, "p.clap"});
+    }
+    fails({"--run-for", "5e6", "p.clap"});
+    fails({"--run-for", "0.0001", "p.clap"});
+    REQUIRE(ok({"--run-for", "0.001", "p.clap"}).runForSeconds == 0.001);
+    REQUIRE(ok({"--run-for", "4294967", "p.clap"}).runForSeconds == 4294967.0);
+}
+
+TEST_CASE("print modes combine with each other but not with views")
+{
+    auto o = ok({"--list", "--print", "--print-presets", "p.clap"});
+    REQUIRE(o.list);
+    REQUIRE(o.print);
+    REQUIRE(o.printPresets);
+    REQUIRE_FALSE(o.clapGui);
+
+    REQUIRE(fails({"--validate", "--clapgui", "p.clap"}).find("--clapgui") != std::string::npos);
+    REQUIRE(fails({"--print", "--embeddedgui", "p.clap"}).find("--print") != std::string::npos);
+    fails({"--remotecontrols", "--list", "p.clap"});
+    fails({"--print-presets", "--presets", "p.clap"});
+    REQUIRE(fails({"--all", "--print", "p.clap"}).find("--all") != std::string::npos);
+}
+
+TEST_CASE("the audio note names only what was asked for and not got")
+{
+    auto plain = ok({"p.clap"});
+    REQUIRE_FALSE(plain.sampleRateGiven);
+    REQUIRE_FALSE(plain.blockSizeGiven);
+    REQUIRE(audioRequestNote(plain, 44100, 512).empty());
+
+    auto rate = ok({"--sample-rate", "96000", "p.clap"});
+    REQUIRE(rate.sampleRateGiven);
+    REQUIRE(audioRequestNote(rate, 96000, 512).empty());
+    REQUIRE(audioRequestNote(rate, 48000, 512) == "asked for 96000 Hz");
+
+    auto both = ok({"--sample-rate", "96000", "--block-size", "64", "p.clap"});
+    REQUIRE(audioRequestNote(both, 48000, 512) == "asked for 96000 Hz, block 64");
+    REQUIRE(audioRequestNote(both, 96000, 512) == "asked for block 64");
 }

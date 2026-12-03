@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_CORE_PLUGIN_INSTANCE_H
 #define DEH_CORE_PLUGIN_INSTANCE_H
 
@@ -11,6 +25,7 @@
 
 #include <clap/clap.h>
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -98,7 +113,7 @@ class PluginInstance
     bool activate(const AudioConfig &config, std::string &err);
     void deactivate();
     bool active() const { return active_.load(); }
-    NoteDialect noteDialect() const { return (NoteDialect)dialect_.load(); }
+    NoteDialect noteDialect() const { return (NoteDialect)noteRoute_.load().dialect; }
 
     // [audio] renders one backend callback, splitting it into blocks of at most maxFrames
     void process(const AudioBlock &block);
@@ -122,8 +137,7 @@ class PluginInstance
         return midiQueue_.push(ev);
     }
     uint32_t midiReceived() const { return midiReceived_.load(); }
-    // [main] host side edits, sent in order with the next process, or by params.flush on the
-    // main thread while inactive; gestures go from plugin to host, so a host edit has none
+    // [main] sent in order with the next process or flush; a host edit carries no gesture
     bool setParamValue(clap_id id, double value);
     // [main] observers must remove themselves before they go away
     void addObserver(Observer *o);
@@ -134,11 +148,12 @@ class PluginInstance
     void setGuiHandler(GuiHandler *h) { guiHandler_ = h; }
     void setRestartHandler(std::function<void()> fn) { restartHandler_ = std::move(fn); }
 
-    bool stateDirty() const { return stateDirty_; }
     // frames processed so far; read on the main thread only once audio has stopped
     int64_t processedFrames() const { return steadyTime_; }
     // process calls which returned CLAP_PROCESS_ERROR
     uint32_t processErrors() const { return processErrors_.load(); }
+    // events lost because the block's input list was full
+    uint32_t droppedEvents() const { return droppedEvents_.load(); }
 
   private:
     static PluginInstance *from(const clap_host_t *h)
@@ -148,22 +163,28 @@ class PluginInstance
     static const void *hostGetExtension(const clap_host_t *h, const char *id);
     static bool outputSink(void *ctx, const clap_event_header_t *ev);
     static bool mainFlushSink(void *ctx, const clap_event_header_t *ev);
+    template <typename Fn> static bool guiRequest(const clap_host_t *h, Fn fn);
+    template <typename T> const T *findExtension(const char *id, const char *compatId = nullptr);
 
     bool checkMainThread(const char *what) const;
     void log(clap_log_severity severity, const char *msg) const;
     void runOnMain(std::function<void()> fn);
+    void queryExtensions();
+    void removeTimersAndFds(bool warn);
     void refreshNoteDialect();
-    void buildBuffers(uint32_t maxFrames);
+    bool buildBuffers(uint32_t maxFrames, std::string &err);
+    void takeQueuedMidi(const AudioBlock &block);
     void processChunk(const AudioBlock &block, uint32_t offset, uint32_t frames);
     void silence(const AudioBlock &block);
     static bool pushParamEvent(InputEventList &list, const ParamChange &pc);
+    void takeParamChanges(InputEventList &list);
+    void flushOnAudio();
     void flushOnMain();
     template <typename Fn> void notify(Fn &&fn);
 
     MainLoop &loop_;
     clap_host_t host_{};
     const clap_plugin_t *plugin_{nullptr};
-    bool initialised_{false};
 
     const clap_plugin_gui_t *gui_{nullptr};
     const clap_plugin_params_t *params_{nullptr};
@@ -179,13 +200,22 @@ class PluginInstance
     std::atomic<bool> active_{false};
     std::atomic<bool> processing_{false};
     std::atomic<bool> stopRequested_{false};
-    bool startFailed_{false};
+    std::atomic<bool> startFailed_{false};
     bool justStarted_{false};
+    bool activating_{false};
     std::atomic<uint32_t> processErrors_{0};
     std::atomic<uint32_t> midiReceived_{0};
+    std::atomic<uint32_t> droppedEvents_{0};
+    uint32_t reportedDrops_{0};
     bool audioRunning_{false};
-    std::atomic<int> dialect_{(int)NoteDialect::None};
-    uint16_t notePort_{0};
+    // one atomic, as the audio thread reads it while a rescan may rewrite it
+    struct NoteRoute
+    {
+        uint32_t supported{0};
+        uint16_t port{0};
+        uint8_t dialect{(uint8_t)NoteDialect::None};
+    };
+    std::atomic<NoteRoute> noteRoute_{NoteRoute{}};
     uint32_t maxFrames_{0};
     int64_t steadyTime_{0};
 
@@ -201,6 +231,8 @@ class PluginInstance
     InputEventList inEvents_;
     OutputEventList outEvents_;
     SpscQueue<MidiEvent, 1024> midiQueue_;
+    std::array<MidiEvent, 1024> queuedMidi_{};
+    uint32_t queuedMidiCount_{0};
     SpscQueue<ParamChange, 512> paramIn_;
     SpscQueue<ParamChange, 2048> paramOut_;
     InputEventList mainEvents_;
@@ -209,7 +241,6 @@ class PluginInstance
     std::atomic<bool> callbackRequested_{false};
     std::atomic<bool> restartRequested_{false};
     std::atomic<bool> flushRequested_{false};
-    bool stateDirty_{false};
     std::function<void()> restartHandler_;
     GuiHandler *guiHandler_{nullptr};
     std::set<MainLoop::TimerId> timers_;

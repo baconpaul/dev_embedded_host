@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "gui.h"
 
 #include "saw_filter.h"
@@ -13,6 +27,16 @@ namespace
 constexpr uint32_t kRepaintMs = 33;
 constexpr Time kDoubleClickMs = 300;
 
+XErrorHandler previousErrorHandler = nullptr;
+
+// the default handler exits the process, host and all
+int ignoreBadWindow(Display *dpy, XErrorEvent *e)
+{
+    if (e->error_code == BadWindow)
+        return 0;
+    return previousErrorHandler ? previousErrorHandler(dpy, e) : 0;
+}
+
 class X11View : public View
 {
   public:
@@ -21,10 +45,10 @@ class X11View : public View
     ~X11View() override
     {
         auto &p = gui_.plugin;
-        if (timerId_ != CLAP_INVALID_ID && p.hostTimer)
-            p.hostTimer->unregister_timer(p.host, timerId_);
-        if (fdRegistered_ && p.hostFd)
-            p.hostFd->unregister_fd(p.host, ConnectionNumber(dpy_));
+        if (timerId_ != CLAP_INVALID_ID && p.hostTimer())
+            p.hostTimer()->unregister_timer(p.host(), timerId_);
+        if (fdRegistered_ && p.hostFd())
+            p.hostFd()->unregister_fd(p.host(), ConnectionNumber(dpy_));
         if (!dpy_)
             return;
         if (image_) {
@@ -34,8 +58,18 @@ class X11View : public View
         }
         if (gc_)
             XFreeGC(dpy_, gc_);
-        if (win_)
+        XEvent e;
+        if (win_ && XCheckTypedWindowEvent(dpy_, win_, DestroyNotify, &e))
+            win_ = 0;
+        if (win_) {
+            // the host may have destroyed its window, and ours with it, since we last looked
+            XSync(dpy_, False);
+            previousErrorHandler = XSetErrorHandler(ignoreBadWindow);
             XDestroyWindow(dpy_, win_);
+            XSync(dpy_, False);
+            XSetErrorHandler(previousErrorHandler);
+            previousErrorHandler = nullptr;
+        }
         XCloseDisplay(dpy_);
     }
 
@@ -58,7 +92,8 @@ class X11View : public View
         win_ = XCreateSimpleWindow(dpy_, (Window)parent->x11, 0, 0, kGuiWidth, kGuiHeight, 0, 0,
                                    BlackPixel(dpy_, screen));
         XSelectInput(dpy_, win_,
-                     ExposureMask | ButtonPressMask | ButtonReleaseMask | Button1MotionMask);
+                     ExposureMask | ButtonPressMask | ButtonReleaseMask | Button1MotionMask |
+                         StructureNotifyMask);
         gc_ = XCreateGC(dpy_, win_, 0, nullptr);
         auto &c = gui_.canvas;
         image_ = XCreateImage(dpy_, visual, (unsigned)depth, ZPixmap, 0,
@@ -71,9 +106,10 @@ class X11View : public View
         // canvas words are native endian, and every platform we build for is little endian
         image_->byte_order = LSBFirst;
 
-        if (p.hostFd && p.hostFd->register_fd(p.host, ConnectionNumber(dpy_), CLAP_POSIX_FD_READ))
+        if (p.hostFd() &&
+            p.hostFd()->register_fd(p.host(), ConnectionNumber(dpy_), CLAP_POSIX_FD_READ))
             fdRegistered_ = true;
-        if (!p.hostTimer || !p.hostTimer->register_timer(p.host, kRepaintMs, &timerId_))
+        if (!p.hostTimer() || !p.hostTimer()->register_timer(p.host(), kRepaintMs, &timerId_))
             timerId_ = CLAP_INVALID_ID;
         if (!fdRegistered_ || timerId_ == CLAP_INVALID_ID)
             p.log(CLAP_LOG_WARNING, "saw filter: the host lacks posix-fd-support or "
@@ -84,6 +120,8 @@ class X11View : public View
 
     bool show() override
     {
+        if (!win_)
+            return false;
         XMapWindow(dpy_, win_);
         XFlush(dpy_);
         return true;
@@ -91,6 +129,8 @@ class X11View : public View
 
     bool hide() override
     {
+        if (!win_)
+            return false;
         XUnmapWindow(dpy_, win_);
         XFlush(dpy_);
         return true;
@@ -98,6 +138,8 @@ class X11View : public View
 
     void repaint() override
     {
+        if (!win_)
+            return;
         XPutImage(dpy_, win_, gc_, image_, 0, 0, 0, 0, (unsigned)gui_.canvas.width(),
                   (unsigned)gui_.canvas.height());
         XFlush(dpy_);
@@ -119,6 +161,11 @@ class X11View : public View
             XEvent e;
             XNextEvent(dpy_, &e);
             switch (e.type) {
+            case DestroyNotify:
+                // the host destroyed its window, which took ours with it
+                if (e.xdestroywindow.window == win_)
+                    win_ = 0;
+                break;
             case Expose:
                 if (e.xexpose.count == 0)
                     repaint();

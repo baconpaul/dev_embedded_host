@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "saw_filter.h"
 
 #include <cstring>
@@ -11,7 +25,8 @@ const clap_plugin_factory_t kFactory = {
     },
     [](const clap_plugin_factory_t *, const clap_host_t *host,
        const char *id) -> const clap_plugin_t * {
-        if (!id || std::strcmp(id, sawfilter::kDescriptor.id) != 0)
+        if (!host || !clap_version_is_compatible(host->clap_version) || !id ||
+            std::strcmp(id, sawfilter::kDescriptor.id) != 0)
             return nullptr;
         return sawfilter::createPlugin(host);
     },

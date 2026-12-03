@@ -1,4 +1,20 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "report.h"
+
+#include "text.h"
 
 #include "clap/ext/draft/embedded-hardware.h"
 
@@ -117,8 +133,9 @@ void printAudioPorts(const PluginInstance &inst, FILE *out)
                 std::fprintf(out, "    %u: get failed\n", i);
                 continue;
             }
-            std::fprintf(out, "    %u: id %u \"%s\" %u ch%s%s%s\n", i, info.id, info.name,
-                         info.channel_count, info.port_type ? " " : "", orEmpty(info.port_type),
+            std::fprintf(out, "    %u: id %u \"%s\" %u ch%s%s%s\n", i, info.id,
+                         fixedString(info.name).c_str(), info.channel_count,
+                         info.port_type ? " " : "", orEmpty(info.port_type),
                          (info.flags & CLAP_AUDIO_PORT_IS_MAIN) ? " main" : "");
         }
     }
@@ -140,7 +157,7 @@ void printNotePorts(const PluginInstance &inst, FILE *out)
                 continue;
             }
             std::fprintf(out, "    %u: id %u \"%s\" dialects %s, preferred %s\n", i, info.id,
-                         info.name, dialects(info.supported_dialects).c_str(),
+                         fixedString(info.name).c_str(), dialects(info.supported_dialects).c_str(),
                          dialects(info.preferred_dialect).c_str());
         }
     }
@@ -167,7 +184,7 @@ std::string paramName(const PluginInstance &inst, clap_id id)
     for (uint32_t i = 0; i < n; ++i) {
         clap_param_info_t info{};
         if (p->get_info(inst.plugin(), i, &info) && info.id == id)
-            return info.name;
+            return fixedString(info.name);
     }
     return "?";
 }
@@ -192,13 +209,14 @@ void printParams(const PluginInstance &inst, FILE *out)
         char text[256] = {0};
         if (!hasValue || !p->value_to_text(inst.plugin(), info.id, value, text, sizeof(text)))
             text[0] = 0;
-        std::string module = info.module[0] ? std::string(info.module) + "/" : "";
-        std::fprintf(out, "  %u: %s%s  [%g .. %g] default %g", info.id, module.c_str(), info.name,
-                     info.min_value, info.max_value, info.default_value);
+        std::string module = info.module[0] ? fixedString(info.module) + "/" : "";
+        std::fprintf(out, "  %u: %s%s  [%g .. %g] default %g", info.id, module.c_str(),
+                     fixedString(info.name).c_str(), info.min_value, info.max_value,
+                     info.default_value);
         if (hasValue)
             std::fprintf(out, "  value %g", value);
         if (text[0])
-            std::fprintf(out, " \"%s\"", text);
+            std::fprintf(out, " \"%s\"", fixedString(text).c_str());
         auto flags = paramFlags(info.flags);
         if (!flags.empty())
             std::fprintf(out, "  (%s)", flags.c_str());
@@ -221,9 +239,9 @@ void printRemoteControls(const PluginInstance &inst, FILE *out)
             std::fprintf(out, "  page %u: get failed\n", i);
             continue;
         }
-        std::fprintf(out, "  page %u: id %u \"%s\"%s%s%s\n", i, page.page_id, page.page_name,
-                     page.section_name[0] ? " in " : "", page.section_name,
-                     page.is_for_preset ? " (preset)" : "");
+        std::fprintf(out, "  page %u: id %u \"%s\"%s%s%s\n", i, page.page_id,
+                     fixedString(page.page_name).c_str(), page.section_name[0] ? " in " : "",
+                     fixedString(page.section_name).c_str(), page.is_for_preset ? " (preset)" : "");
         for (uint32_t k = 0; k < CLAP_REMOTE_CONTROLS_COUNT; ++k) {
             if (page.param_ids[k] == CLAP_INVALID_ID)
                 continue;
@@ -255,6 +273,7 @@ void printGui(const PluginInstance &inst, FILE *out)
     if (g->get_preferred_api && g->get_preferred_api(inst.plugin(), &api, &floating) && api)
         std::fprintf(out, "  preferred: %s%s\n", api, floating ? " floating" : "");
 }
+
 std::string routeText(uint32_t r)
 {
     if (r == (CLAP_EMBEDDED_HARDWARE_ROUTE_PROCESS | CLAP_EMBEDDED_HARDWARE_ROUTE_MAIN_THREAD))
@@ -374,28 +393,12 @@ void printPluginReport(const PluginInstance &inst, FILE *out)
     printEmbedded(inst, out);
 }
 
-} // namespace deh
-
-namespace deh
-{
-
-namespace
-{
-std::string joined(const std::vector<std::string> &v)
-{
-    std::string s;
-    for (auto &x : v)
-        s += (s.empty() ? "" : ", ") + x;
-    return s;
-}
-} // namespace
-
 void printPresetReport(const presets::Index &ix, double seconds, FILE *out)
 {
-    std::fprintf(out, "presets: %s %s, %zu providers, %zu presets in %.2f s\n",
-                 ix.pluginId.c_str(), ix.pluginVersion.c_str(), ix.providers.size(),
-                 ix.presets.size(), seconds);
-    std::fprintf(out, "  %u files or plugin locations read, %u failed, %u presets for other plugins%s\n",
+    std::fprintf(out, "presets: %s %s, %zu providers, %zu presets in %.2f s\n", ix.pluginId.c_str(),
+                 ix.pluginVersion.c_str(), ix.providers.size(), ix.presets.size(), seconds);
+    std::fprintf(out,
+                 "  %u files or plugin locations read, %u failed, %u presets for other plugins%s\n",
                  ix.filesRead, ix.filesFailed, ix.otherPlugins, ix.cancelled ? ", cancelled" : "");
     for (auto &p : ix.providers)
         std::fprintf(out, "provider %s \"%s\"%s%s%s\n", p.id.c_str(), p.name.c_str(),

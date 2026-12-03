@@ -1,10 +1,23 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "plugin_instance.h"
+#include "util.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <thread>
 
 namespace deh
 {
@@ -12,6 +25,10 @@ namespace deh
 namespace
 {
 thread_local bool tAudioThread = false;
+
+constexpr uint32_t kMaxAudioPorts = 64;
+constexpr uint32_t kMaxPortChannels = 64;
+constexpr uint32_t kMaxNotePorts = 64;
 
 struct AudioThreadScope
 {
@@ -41,6 +58,53 @@ const char *severityName(clap_log_severity s)
         return "log";
     }
 }
+
+// every clap extension is a table of functions, all of them required
+template <typename T> bool allFunctionsSet(const T *ext)
+{
+    using Fn = void (*)();
+    static_assert(sizeof(T) % sizeof(Fn) == 0, "not a table of functions");
+    for (size_t at = 0; at < sizeof(T); at += sizeof(Fn)) {
+        Fn f;
+        std::memcpy(&f, reinterpret_cast<const char *>(ext) + at, sizeof(f));
+        if (!f)
+            return false;
+    }
+    return true;
+}
+
+const char *missingFunction(const clap_plugin_t *p)
+{
+    if (!p->init)
+        return "init";
+    if (!p->destroy)
+        return "destroy";
+    if (!p->activate)
+        return "activate";
+    if (!p->deactivate)
+        return "deactivate";
+    if (!p->start_processing)
+        return "start_processing";
+    if (!p->stop_processing)
+        return "stop_processing";
+    if (!p->reset)
+        return "reset";
+    if (!p->process)
+        return "process";
+    if (!p->get_extension)
+        return "get_extension";
+    if (!p->on_main_thread)
+        return "on_main_thread";
+    return nullptr;
+}
+
+uint32_t queuedFrame(const MidiEvent &m, const AudioBlock &b)
+{
+    if (!m.hostTime || !b.midiHostTime || b.framesPerHostTick <= 0 || m.hostTime <= b.midiHostTime)
+        return 0;
+    double f = (double)(m.hostTime - b.midiHostTime) * b.framesPerHostTick;
+    return f >= b.frames - 1 ? b.frames - 1 : (uint32_t)f;
+}
 } // namespace
 
 embedded::EmbeddedHost *embedded::embeddedHostOf(const clap_host_t *host)
@@ -59,9 +123,8 @@ PluginInstance::PluginInstance(MainLoop &loop, embedded::Device device)
     host_.version = "0.1.0";
     host_.get_extension = &PluginInstance::hostGetExtension;
     host_.request_restart = [](const clap_host_t *h) { from(h)->restartRequested_ = true; };
-    host_.request_process = [](const clap_host_t *h) {
-        // the host always processes while active, so there is nothing to wake
-    };
+    // lets a plugin whose start_processing failed ask to start again
+    host_.request_process = [](const clap_host_t *h) { from(h)->startFailed_ = false; };
     host_.request_callback = [](const clap_host_t *h) { from(h)->callbackRequested_ = true; };
     embedded_ = std::make_unique<embedded::EmbeddedHost>(loop_, std::move(device));
 }
@@ -69,6 +132,7 @@ PluginInstance::PluginInstance(MainLoop &loop, embedded::Device device)
 PluginInstance::~PluginInstance()
 {
     destroy();
+    removeTimersAndFds(true);
 }
 
 bool PluginInstance::create(const PluginLibrary &library, const clap_plugin_descriptor_t *desc,
@@ -84,7 +148,7 @@ bool PluginInstance::create(const clap_plugin_factory_t *factory,
         err = "already created";
         return false;
     }
-    if (!desc || !factory) {
+    if (!desc || !desc->id || !factory || !factory->create_plugin) {
         err = "no such plugin";
         return false;
     }
@@ -94,36 +158,71 @@ bool PluginInstance::create(const clap_plugin_factory_t *factory,
         err = std::string("create_plugin failed for ") + desc->id;
         return false;
     }
-    if (!plugin_->init(plugin_)) {
-        err = std::string("init failed for ") + desc->id;
-        plugin_->destroy(plugin_);
+    auto fail = [&](const std::string &why) {
+        err = why + " for " + desc->id;
+        if (plugin_->destroy)
+            plugin_->destroy(plugin_);
         plugin_ = nullptr;
+        removeTimersAndFds(true);
         embedded_->beforeCreate();
         return false;
-    }
-    initialised_ = true;
-
-    auto ext = [this](const char *id) { return plugin_->get_extension(plugin_, id); };
-    gui_ = static_cast<const clap_plugin_gui_t *>(ext(CLAP_EXT_GUI));
-    params_ = static_cast<const clap_plugin_params_t *>(ext(CLAP_EXT_PARAMS));
-    audioPorts_ = static_cast<const clap_plugin_audio_ports_t *>(ext(CLAP_EXT_AUDIO_PORTS));
-    notePorts_ = static_cast<const clap_plugin_note_ports_t *>(ext(CLAP_EXT_NOTE_PORTS));
-    remoteControls_ =
-        static_cast<const clap_plugin_remote_controls_t *>(ext(CLAP_EXT_REMOTE_CONTROLS));
-    if (!remoteControls_)
-        remoteControls_ = static_cast<const clap_plugin_remote_controls_t *>(
-            ext(CLAP_EXT_REMOTE_CONTROLS_COMPAT));
-    latency_ = static_cast<const clap_plugin_latency_t *>(ext(CLAP_EXT_LATENCY));
-    state_ = static_cast<const clap_plugin_state_t *>(ext(CLAP_EXT_STATE));
-    presetLoad_ = static_cast<const clap_plugin_preset_load_t *>(ext(CLAP_EXT_PRESET_LOAD));
-    if (!presetLoad_)
-        presetLoad_ =
-            static_cast<const clap_plugin_preset_load_t *>(ext(CLAP_EXT_PRESET_LOAD_COMPAT));
-    timerExt_ = static_cast<const clap_plugin_timer_support_t *>(ext(CLAP_EXT_TIMER_SUPPORT));
-    fdExt_ = static_cast<const clap_plugin_posix_fd_support_t *>(ext(CLAP_EXT_POSIX_FD_SUPPORT));
+    };
+    if (auto *missing = missingFunction(plugin_))
+        return fail(std::string("clap_plugin.") + missing + " is null");
+    if (!plugin_->init(plugin_))
+        return fail("init failed");
+    queryExtensions();
     refreshNoteDialect();
     embedded_->afterInit(plugin_);
     return true;
+}
+
+template <typename T> const T *PluginInstance::findExtension(const char *id, const char *compatId)
+{
+    auto *e = static_cast<const T *>(plugin_->get_extension(plugin_, id));
+    if (!e && compatId) {
+        id = compatId;
+        e = static_cast<const T *>(plugin_->get_extension(plugin_, id));
+    }
+    if (e && !allFunctionsSet(e)) {
+        std::fprintf(stderr, "[plugin misbehaving] %s has a null function; treating it as absent\n",
+                     id);
+        return nullptr;
+    }
+    return e;
+}
+
+void PluginInstance::queryExtensions()
+{
+    gui_ = findExtension<clap_plugin_gui_t>(CLAP_EXT_GUI);
+    params_ = findExtension<clap_plugin_params_t>(CLAP_EXT_PARAMS);
+    audioPorts_ = findExtension<clap_plugin_audio_ports_t>(CLAP_EXT_AUDIO_PORTS);
+    notePorts_ = findExtension<clap_plugin_note_ports_t>(CLAP_EXT_NOTE_PORTS);
+    remoteControls_ = findExtension<clap_plugin_remote_controls_t>(CLAP_EXT_REMOTE_CONTROLS,
+                                                                   CLAP_EXT_REMOTE_CONTROLS_COMPAT);
+    latency_ = findExtension<clap_plugin_latency_t>(CLAP_EXT_LATENCY);
+    state_ = findExtension<clap_plugin_state_t>(CLAP_EXT_STATE);
+    presetLoad_ =
+        findExtension<clap_plugin_preset_load_t>(CLAP_EXT_PRESET_LOAD, CLAP_EXT_PRESET_LOAD_COMPAT);
+    timerExt_ = findExtension<clap_plugin_timer_support_t>(CLAP_EXT_TIMER_SUPPORT);
+    fdExt_ = findExtension<clap_plugin_posix_fd_support_t>(CLAP_EXT_POSIX_FD_SUPPORT);
+}
+
+void PluginInstance::removeTimersAndFds(bool warn)
+{
+    // the callbacks hold this instance, so none may outlive the plugin
+    for (auto id : timers_) {
+        if (warn)
+            std::fprintf(stderr, "[plugin misbehaving] timer %u still registered at destroy\n", id);
+        loop_.removeTimer(id);
+    }
+    timers_.clear();
+    for (auto fd : fds_) {
+        if (warn)
+            std::fprintf(stderr, "[plugin misbehaving] fd %d still registered at destroy\n", fd);
+        loop_.removeFd(fd);
+    }
+    fds_.clear();
 }
 
 void PluginInstance::destroy()
@@ -133,15 +232,9 @@ void PluginInstance::destroy()
     embedded_->beforeDestroy();
     if (active_)
         deactivate();
-    for (auto id : timers_)
-        loop_.removeTimer(id);
-    timers_.clear();
-    for (auto fd : fds_)
-        loop_.removeFd(fd);
-    fds_.clear();
     plugin_->destroy(plugin_);
     plugin_ = nullptr;
-    initialised_ = false;
+    removeTimersAndFds(true);
     gui_ = nullptr;
     params_ = nullptr;
     audioPorts_ = nullptr;
@@ -169,17 +262,24 @@ bool PluginInstance::loadPreset(uint32_t kind, const char *location, const char 
 
 void PluginInstance::refreshNoteDialect()
 {
-    auto d = NoteDialect::None;
-    notePort_ = 0;
-    if (notePorts_ && notePorts_->count(plugin_, true) > 0) {
+    NoteRoute route;
+    uint32_t n = notePorts_ ? std::min(notePorts_->count(plugin_, true), kMaxNotePorts) : 0;
+    for (uint32_t i = 0; i < n; ++i) {
         clap_note_port_info_t info{};
-        if (notePorts_->get(plugin_, 0, true, &info))
-            d = chooseNoteDialect(info.supported_dialects, info.preferred_dialect);
+        if (!notePorts_->get(plugin_, i, true, &info))
+            continue;
+        auto d = chooseNoteDialect(info.supported_dialects, info.preferred_dialect);
+        if (d == NoteDialect::None)
+            continue;
+        route.supported = info.supported_dialects;
+        route.port = (uint16_t)i;
+        route.dialect = (uint8_t)d;
+        break;
     }
-    dialect_ = (int)d;
+    noteRoute_ = route;
 }
 
-void PluginInstance::buildBuffers(uint32_t maxFrames)
+bool PluginInstance::buildBuffers(uint32_t maxFrames, std::string &err)
 {
     inPorts_.clear();
     outPorts_.clear();
@@ -189,13 +289,25 @@ void PluginInstance::buildBuffers(uint32_t maxFrames)
 
     auto build = [&](bool isInput, std::vector<Port> &ports,
                      std::vector<clap_audio_buffer_t> &bufs) {
+        const char *dir = isInput ? "input" : "output";
         uint32_t n = audioPorts_ ? audioPorts_->count(plugin_, isInput) : 0;
+        if (n > kMaxAudioPorts) {
+            err = "the plugin declares " + std::to_string(n) + " audio " + dir +
+                  " ports; the host takes at most " + std::to_string(kMaxAudioPorts);
+            return false;
+        }
         ports.resize(n);
         bufs.resize(n);
         for (uint32_t i = 0; i < n; ++i) {
             clap_audio_port_info_t info{};
             if (!audioPorts_->get(plugin_, i, isInput, &info))
                 info.channel_count = 0;
+            if (info.channel_count > kMaxPortChannels) {
+                err = "audio " + std::string(dir) + " port " + std::to_string(i) + " declares " +
+                      std::to_string(info.channel_count) + " channels; the host takes at most " +
+                      std::to_string(kMaxPortChannels);
+                return false;
+            }
             if (!isInput && mainOut_ < 0 && (info.flags & CLAP_AUDIO_PORT_IS_MAIN))
                 mainOut_ = (int)i;
             auto &p = ports[i];
@@ -208,11 +320,15 @@ void PluginInstance::buildBuffers(uint32_t maxFrames)
             b.data32 = p.pointers.empty() ? nullptr : p.pointers.data();
             b.channel_count = info.channel_count;
         }
+        return true;
     };
-    build(true, inPorts_, inBuffers_);
-    build(false, outPorts_, outBuffers_);
+    if (!build(true, inPorts_, inBuffers_) || !build(false, outPorts_, outBuffers_)) {
+        std::fprintf(stderr, "[plugin misbehaving] %s\n", err.c_str());
+        return false;
+    }
     if (mainOut_ < 0 && !outPorts_.empty())
         mainOut_ = 0;
+    return true;
 }
 
 bool PluginInstance::activate(const AudioConfig &config, std::string &err)
@@ -226,9 +342,13 @@ bool PluginInstance::activate(const AudioConfig &config, std::string &err)
         return false;
     }
     maxFrames_ = config.maxFrames;
-    buildBuffers(maxFrames_);
+    if (!buildBuffers(maxFrames_, err))
+        return false;
     refreshNoteDialect();
-    if (!plugin_->activate(plugin_, config.sampleRate, 1, maxFrames_)) {
+    activating_ = true;
+    bool ok = plugin_->activate(plugin_, config.sampleRate, 1, maxFrames_);
+    activating_ = false;
+    if (!ok) {
         err = "plugin activate failed";
         return false;
     }
@@ -254,7 +374,7 @@ void PluginInstance::stopProcessingWithoutAudioThread()
 {
     if (!processing_)
         return;
-    log(CLAP_LOG_WARNING, "audio stopped before the plugin did; calling stop_processing late");
+    log(CLAP_LOG_WARNING, "no audio thread called stop_processing; calling it late on main");
     AudioThreadScope scope;
     plugin_->stop_processing(plugin_);
     processing_ = false;
@@ -274,13 +394,15 @@ void PluginInstance::suspendDevice(const std::function<void()> &pumpAudio)
     requestStopProcessing();
     if (processing_) {
         if (audioRunning_) {
-            auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-            while (processing_ && std::chrono::steady_clock::now() < until)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        } else if (pumpAudio) {
-            pumpAudio();
+            // stop_processing must not race process, so a late stop stays with the audio thread
+            if (!waitUntil([this] { return !processing_.load(); }))
+                log(CLAP_LOG_WARNING, "the audio thread did not stop processing within 500 ms; "
+                                      "it will when it next runs");
+        } else {
+            if (pumpAudio)
+                pumpAudio();
+            stopProcessingWithoutAudioThread();
         }
-        stopProcessingWithoutAudioThread();
     }
     embedded_->suspendEnd();
 }
@@ -313,6 +435,7 @@ void PluginInstance::process(const AudioBlock &block)
             plugin_->stop_processing(plugin_);
             processing_ = false;
         }
+        flushOnAudio();
         silence(block);
         return;
     }
@@ -325,43 +448,51 @@ void PluginInstance::process(const AudioBlock &block)
         }
     }
     if (!processing_) {
+        flushOnAudio();
         silence(block);
         return;
     }
+    if (block.frames == 0)
+        return;
+    takeQueuedMidi(block);
     for (uint32_t offset = 0; offset < block.frames; offset += maxFrames_)
         processChunk(block, offset, std::min(maxFrames_, block.frames - offset));
+}
+
+void PluginInstance::takeQueuedMidi(const AudioBlock &block)
+{
+    queuedMidiCount_ = 0;
+    MidiEvent m;
+    while (queuedMidiCount_ < queuedMidi_.size() && midiQueue_.pop(m)) {
+        m.frame = queuedFrame(m, block);
+        queuedMidi_[queuedMidiCount_++] = m;
+    }
 }
 
 void PluginInstance::processChunk(const AudioBlock &block, uint32_t offset, uint32_t frames)
 {
     inEvents_.clear();
-    if (offset == 0) {
-        ParamChange pc;
-        while (paramIn_.pop(pc))
-            pushParamEvent(inEvents_, pc);
-    }
-    auto dialect = noteDialect();
+    if (offset == 0)
+        takeParamChanges(inEvents_);
+    auto route = noteRoute_.load();
     ClapEventStorage storage;
-    if (offset == 0) {
-        MidiEvent m;
-        while (midiQueue_.pop(m)) {
-            m.frame = 0;
-            if (midiToClap(m, notePort_, dialect, storage))
-                inEvents_.push(&storage.header);
+    auto addMidi = [&](const MidiEvent *events, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) {
+            auto m = events[i];
+            if (m.frame < offset || m.frame >= offset + frames)
+                continue;
+            m.frame -= offset;
+            if (midiToClap(m, route.port, (NoteDialect)route.dialect, route.supported, storage) &&
+                !inEvents_.push(&storage.header))
+                droppedEvents_.fetch_add(1, std::memory_order_relaxed);
         }
-    }
+    };
+    addMidi(queuedMidi_.data(), queuedMidiCount_);
     if (offset == 0) {
         embedded_->audioBlockStart(inEvents_, justStarted_);
         justStarted_ = false;
     }
-    for (uint32_t i = 0; i < block.midiCount; ++i) {
-        auto m = block.midi[i];
-        if (m.frame < offset || m.frame >= offset + frames)
-            continue;
-        m.frame -= offset;
-        if (midiToClap(m, notePort_, dialect, storage))
-            inEvents_.push(&storage.header);
-    }
+    addMidi(block.midi, block.midiCount);
 
     for (auto &p : inPorts_)
         for (auto &c : p.channels)
@@ -411,6 +542,24 @@ bool PluginInstance::pushParamEvent(InputEventList &list, const ParamChange &pc)
     return list.push(&ev.header);
 }
 
+void PluginInstance::takeParamChanges(InputEventList &list)
+{
+    // what does not fit stays queued for the next block or flush
+    ParamChange pc;
+    while (!list.full() && paramIn_.pop(pc))
+        pushParamEvent(list, pc);
+}
+
+void PluginInstance::flushOnAudio()
+{
+    bool requested = flushRequested_.exchange(false);
+    if (!params_ || (!requested && paramIn_.empty()))
+        return;
+    inEvents_.clear();
+    takeParamChanges(inEvents_);
+    params_->flush(plugin_, inEvents_.clap(), outEvents_.clap());
+}
+
 bool PluginInstance::setParamValue(clap_id id, double value)
 {
     if (!paramIn_.push({id, value}))
@@ -443,9 +592,7 @@ template <typename Fn> void PluginInstance::notify(Fn &&fn)
 void PluginInstance::flushOnMain()
 {
     mainEvents_.clear();
-    ParamChange pc;
-    while (paramIn_.pop(pc))
-        pushParamEvent(mainEvents_, pc);
+    takeParamChanges(mainEvents_);
     OutputEventList out(&mainFlushSink, this);
     params_->flush(plugin_, mainEvents_.clap(), out.clap());
 }
@@ -478,7 +625,7 @@ void PluginInstance::idle()
         return;
     if (callbackRequested_.exchange(false))
         plugin_->on_main_thread(plugin_);
-    // flush belongs to the audio thread while active, and the audio thread always processes
+    // while active the audio thread flushes, whether or not the plugin is processing
     if (!active_ && params_ && (flushRequested_ || !paramIn_.empty())) {
         flushRequested_ = false;
         flushOnMain();
@@ -487,6 +634,11 @@ void PluginInstance::idle()
     while (paramOut_.pop(pc))
         notify([&](Observer *o) { o->paramValueChanged(pc.id, pc.value); });
     embedded_->idle();
+    if (auto dropped = droppedEvents_.load(); dropped != reportedDrops_) {
+        std::fprintf(stderr, "[host] %u input events dropped, as the block's event list was full\n",
+                     dropped - reportedDrops_);
+        reportedDrops_ = dropped;
+    }
     if (restartRequested_.exchange(false)) {
         if (restartHandler_)
             restartHandler_();
@@ -521,6 +673,20 @@ void PluginInstance::runOnMain(std::function<void()> fn)
     });
 }
 
+template <typename Fn> bool PluginInstance::guiRequest(const clap_host_t *h, Fn fn)
+{
+    auto *self = from(h);
+    if (!self->guiHandler_)
+        return false;
+    if (self->loop_.isMainThread())
+        return fn(*self->guiHandler_);
+    self->runOnMain([self, fn] {
+        if (self->guiHandler_)
+            fn(*self->guiHandler_);
+    });
+    return true;
+}
+
 const void *PluginInstance::hostGetExtension(const clap_host_t *h, const char *id)
 {
     static const clap_host_log_t log = {
@@ -552,16 +718,17 @@ const void *PluginInstance::hostGetExtension(const clap_host_t *h, const char *i
             from(h)->flushRequested_ = true;
         }};
 
-    static const clap_host_state_t state = {[](const clap_host_t *h) {
-        auto *self = from(h);
-        self->checkMainThread("state.mark_dirty");
-        self->stateDirty_ = true;
-    }};
+    static const clap_host_state_t state = {
+        [](const clap_host_t *h) { from(h)->checkMainThread("state.mark_dirty"); }};
 
     static const clap_host_latency_t latency = {[](const clap_host_t *h) {
         auto *self = from(h);
-        self->checkMainThread("latency.changed");
-        self->log(CLAP_LOG_INFO, "plugin reported a latency change");
+        if (!self->checkMainThread("latency.changed"))
+            return;
+        if (self->activating_)
+            self->log(CLAP_LOG_INFO, "plugin reported a latency change");
+        else
+            std::fprintf(stderr, "[plugin misbehaving] latency.changed outside activate\n");
     }};
 
     static const clap_host_audio_ports_t audioPorts = {
@@ -584,56 +751,30 @@ const void *PluginInstance::hostGetExtension(const clap_host_t *h, const char *i
                 self->refreshNoteDialect();
         }};
 
-    static const clap_host_gui_t gui = {[](const clap_host_t *h) {
-                                            auto *self = from(h);
-                                            self->runOnMain([self] {
-                                                if (self->guiHandler_)
-                                                    self->guiHandler_->resizeHintsChanged();
-                                            });
-                                        },
-                                        [](const clap_host_t *h, uint32_t w, uint32_t hgt) {
-                                            auto *self = from(h);
-                                            if (!self->guiHandler_)
-                                                return false;
-                                            if (self->loop_.isMainThread())
-                                                return self->guiHandler_->requestResize(w, hgt);
-                                            self->runOnMain([self, w, hgt] {
-                                                if (self->guiHandler_)
-                                                    self->guiHandler_->requestResize(w, hgt);
-                                            });
-                                            return true;
-                                        },
-                                        [](const clap_host_t *h) {
-                                            auto *self = from(h);
-                                            if (!self->guiHandler_)
-                                                return false;
-                                            if (self->loop_.isMainThread())
-                                                return self->guiHandler_->requestShow();
-                                            self->runOnMain([self] {
-                                                if (self->guiHandler_)
-                                                    self->guiHandler_->requestShow();
-                                            });
-                                            return true;
-                                        },
-                                        [](const clap_host_t *h) {
-                                            auto *self = from(h);
-                                            if (!self->guiHandler_)
-                                                return false;
-                                            if (self->loop_.isMainThread())
-                                                return self->guiHandler_->requestHide();
-                                            self->runOnMain([self] {
-                                                if (self->guiHandler_)
-                                                    self->guiHandler_->requestHide();
-                                            });
-                                            return true;
-                                        },
-                                        [](const clap_host_t *h, bool wasDestroyed) {
-                                            auto *self = from(h);
-                                            self->runOnMain([self, wasDestroyed] {
-                                                if (self->guiHandler_)
-                                                    self->guiHandler_->closed(wasDestroyed);
-                                            });
-                                        }};
+    static const clap_host_gui_t gui = {
+        [](const clap_host_t *h) {
+            auto *self = from(h);
+            self->runOnMain([self] {
+                if (self->guiHandler_)
+                    self->guiHandler_->resizeHintsChanged();
+            });
+        },
+        [](const clap_host_t *h, uint32_t w, uint32_t hgt) {
+            return guiRequest(h, [w, hgt](GuiHandler &g) { return g.requestResize(w, hgt); });
+        },
+        [](const clap_host_t *h) {
+            return guiRequest(h, [](GuiHandler &g) { return g.requestShow(); });
+        },
+        [](const clap_host_t *h) {
+            return guiRequest(h, [](GuiHandler &g) { return g.requestHide(); });
+        },
+        [](const clap_host_t *h, bool wasDestroyed) {
+            auto *self = from(h);
+            self->runOnMain([self, wasDestroyed] {
+                if (self->guiHandler_)
+                    self->guiHandler_->closed(wasDestroyed);
+            });
+        }};
 
     static const clap_host_timer_support_t timers = {
         [](const clap_host_t *h, uint32_t periodMs, clap_id *timerId) {

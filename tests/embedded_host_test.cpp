@@ -1,9 +1,25 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "fake_embedded_plugin.h"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <set>
+#include <thread>
 
 using namespace fake;
 using namespace deh::embedded;
@@ -108,7 +124,7 @@ TEST_CASE("embedded host: details are read by type, with room for the struct")
     CHECK(light.header.type == CLAP_EMBEDDED_HARDWARE_DETAIL_LIGHT);
     CHECK(light.header.size == sizeof(light));
     CHECK(light.pixel_count == 1);
-    CHECK(light.arc_sweep_deg == 360);
+    CHECK(light.arc_sweep_deg == 0);
 
     // a newer plugin's bigger struct gets the rest zeroed
     struct
@@ -830,4 +846,336 @@ TEST_CASE("embedded host: the plugin's request_quit reaches the listener")
     r.idle();
     CHECK(l.reason == "bye");
     r.host().removeListener(&l);
+}
+
+namespace
+{
+// the embedded events in a process list, in order
+std::vector<Received> embeddedIn(const deh::InputEventList &list)
+{
+    std::vector<Received> r;
+    for (uint32_t i = 0; i < list.size(); ++i) {
+        auto *ev = list.get(i);
+        if (ev->space_id != kSpaceId)
+            continue;
+        auto *b = reinterpret_cast<const uint8_t *>(ev);
+        r.push_back({{b, b + ev->size}});
+    }
+    return r;
+}
+
+// fills the list with core events, leaving room for this many more
+void fillLeaving(deh::InputEventList &list, uint32_t room)
+{
+    list.clear();
+    clap_event_param_value_t pv{};
+    pv.header.size = sizeof(pv);
+    pv.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    pv.header.type = CLAP_EVENT_PARAM_VALUE;
+    while (list.size() < deh::InputEventList::kCapacity - room)
+        list.push(&pv.header);
+}
+} // namespace
+
+TEST_CASE("embedded host: a null function in the plugin side leaves it out, without a crash")
+{
+    Rig r([](Plugin &p) {
+        p.editExtension = [](clap_plugin_embedded_hardware_t &e) { e.suspend = nullptr; };
+    });
+    REQUIRE(r.created);
+    CHECK_FALSE(r.host().hasPluginSide());
+    CHECK(r.host().optedIn());
+    CHECK(r.host().diagnostics().incompleteExtension == 1);
+    REQUIRE_FALSE(r.host().diagnostics().problems.empty());
+    CHECK(r.host().diagnostics().problems[0].find("suspend is null") != std::string::npos);
+    CHECK(r.fake.inputAsks.empty());
+    CHECK(r.host().inputRouting(ids::kFaceSouth, kButton) == P);
+    r.instance.suspendDevice();
+    r.instance.resumeDevice();
+    CHECK_FALSE(r.fake.called("suspend"));
+}
+
+TEST_CASE("embedded host: without the plugin side an output stays the host's until written")
+{
+    Rig r([](Plugin &p) { p.pluginSide = false; });
+    r.activate();
+    r.process();
+    r.idle();
+    std::vector<clap_color_t> shown;
+    REQUIRE(r.host().shownPixels(ids::kStatusLed, shown));
+    CHECK(shown[0].red == 255);
+    CHECK_FALSE(r.host().pluginOwns(ids::kStatusLed));
+    CHECK_FALSE(r.host().pluginOwns(ids::kScreen));
+    CHECK(r.host().textLines(ids::kScreen).empty());
+
+    r.fake.audioOut.push_back(
+        pixels(ids::kStatusLed, 0, 1, CLAP_EMBEDDED_HARDWARE_PIXELS_FILL, {colour(12)}));
+    r.process();
+    r.idle();
+    CHECK(r.host().pluginOwns(ids::kStatusLed));
+    REQUIRE(r.host().shownPixels(ids::kStatusLed, shown));
+    CHECK(shown[0].red == 12);
+    CHECK_FALSE(r.host().pluginOwns(ids::kStickLRing));
+
+    // set_pixels from the main thread hands an output over as well
+    clap_color_t c = colour(7);
+    CHECK(r.fake.hw->set_pixels(r.fake.host, ids::kStickLRing, 0, 1, &c));
+    CHECK(r.host().pluginOwns(ids::kStickLRing));
+    REQUIRE(r.host().shownPixels(ids::kStickLRing, shown));
+    CHECK(shown[0].red == 7);
+    CHECK(r.host().diagnostics().unroutedOutputs == 0);
+}
+
+TEST_CASE("embedded host: the clock reads whole from any thread across suspend and resume")
+{
+    Rig r;
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> backwards{0}, reads{0};
+    std::thread reader([&] {
+        uint64_t last = 0;
+        while (!stop.load()) {
+            auto t = r.fake.hw->get_time_ns(r.fake.host);
+            if (t < last)
+                backwards.fetch_add(1);
+            last = t;
+            reads.fetch_add(1);
+        }
+    });
+    for (int i = 0; i < 200; ++i) {
+        r.host().suspendBegin();
+        r.host().suspendEnd();
+        auto frozen = r.host().nowNs();
+        CHECK(r.host().nowNs() == frozen);
+        r.host().resumeBegin();
+        r.host().resumeEnd();
+        CHECK(r.host().nowNs() >= frozen);
+    }
+    while (reads.load() < 1000) {
+    }
+    stop = true;
+    reader.join();
+    CHECK(backwards == 0);
+}
+
+TEST_CASE("embedded host: a full process event list leaves the rest for the next block")
+{
+    Rig r;
+    auto list = std::make_unique<deh::InputEventList>();
+    r.host().audioBlockStart(*list, true);
+    REQUIRE(types(embeddedIn(*list)) == std::vector<uint16_t>{kReset});
+
+    for (auto id : {ids::kFaceSouth, ids::kFaceEast, ids::kFaceWest, ids::kFaceNorth}) {
+        r.host().press(id, true);
+        r.host().press(id, false);
+    }
+    fillLeaving(*list, 3);
+    r.host().audioBlockStart(*list, false);
+    auto first = embeddedIn(*list);
+    CHECK(list->size() == deh::InputEventList::kCapacity);
+    CHECK(first.size() == 3);
+    list->clear();
+    r.host().audioBlockStart(*list, false);
+    auto rest = embeddedIn(*list);
+    CHECK(rest.size() == 5);
+    first.insert(first.end(), rest.begin(), rest.end());
+    REQUIRE(types(first) == std::vector<uint16_t>(8, kButton));
+    for (size_t i = 0; i < first.size(); ++i)
+        CHECK(first[i].as<Button>().pressed == (i % 2 == 0 ? 1u : 0u));
+
+    // a RESET and its replay wait whole for a block with room
+    r.host().press(ids::kStart, true);
+    fillLeaving(*list, 1);
+    r.host().audioBlockStart(*list, true);
+    CHECK(embeddedIn(*list).empty());
+    list->clear();
+    r.host().audioBlockStart(*list, false);
+    auto reset = embeddedIn(*list);
+    REQUIRE(types(reset) == std::vector<uint16_t>{kReset, kButton});
+    CHECK(reset[1].as<Button>().element_id == ids::kStart);
+    CHECK_FALSE(reset[1].header()->flags & CLAP_EVENT_IS_LIVE);
+}
+
+TEST_CASE("embedded host: an overflowing audio queue becomes a RESET with the latest state")
+{
+    Rig r;
+    r.activate();
+    r.process();
+    r.idle();
+    r.fake.audioIn.clear();
+    for (int i = 0; i < 600; ++i) {
+        r.host().press(ids::kStart, true);
+        r.host().press(ids::kStart, false);
+    }
+    r.host().press(ids::kStart, true);
+    r.process();
+    REQUIRE(types(r.fake.audioIn) == std::vector<uint16_t>{kReset, kButton});
+    CHECK(r.fake.audioIn[1].as<Button>().pressed == 1);
+    CHECK_FALSE(r.fake.audioIn[1].header()->flags & CLAP_EVENT_IS_LIVE);
+    r.host().press(ids::kStart, false);
+    r.process();
+    REQUIRE(types(r.fake.audioIn) == std::vector<uint16_t>{kReset, kButton, kButton});
+    CHECK(r.fake.audioIn[2].as<Button>().pressed == 0);
+}
+
+TEST_CASE("embedded host: a device bigger than the audio snapshot is reported")
+{
+    auto device = makeHandheld();
+    for (clap_id id = 1000; id < 1060; ++id) {
+        clap_embedded_hardware_element_info_t e{};
+        e.id = id;
+        e.panel_id = ids::kPanelShoulders;
+        e.parent_id = CLAP_INVALID_ID;
+        e.kind = CLAP_EMBEDDED_HARDWARE_KIND_BUTTON;
+        e.role = CLAP_EMBEDDED_HARDWARE_NO_ROLE;
+        device.elements.push_back(e);
+        device.details.emplace_back();
+    }
+    Rig r({}, device);
+    CHECK(r.host().diagnostics().hostLimits == 1);
+    Rig ok;
+    CHECK(ok.host().diagnostics().hostLimits == 0);
+}
+
+TEST_CASE("embedded host: nothing reaches process_main_thread while suspended")
+{
+    Rig r([](Plugin &p) { p.inputRoute = [](clap_id, uint16_t) -> uint32_t { return M; }; });
+    r.activate();
+    r.process();
+    r.idle();
+    r.fake.mainIn.clear();
+    r.fake.calls.clear();
+    auto resets = r.host().resetsSent(Thread::Main);
+
+    // queued just before the suspend, with a request too
+    r.host().press(ids::kFaceSouth, true);
+    r.fake.hw->request_process_main_thread(r.fake.host);
+    r.instance.suspendDevice([&] { r.process(); });
+    r.idle();
+    // a RESET queued while asleep is not sent either
+    r.fake.inputRoute = [](clap_id id, uint16_t) -> uint32_t { return id == ids::kStart ? 0 : M; };
+    r.fake.hw->routing_changed(r.fake.host);
+    r.idle();
+    r.host().press(ids::kFaceSouth, false);
+    r.host().press(ids::kFaceEast, true);
+    r.idle();
+    CHECK_FALSE(r.fake.called("process_main_thread"));
+    CHECK(r.fake.mainIn.empty());
+    CHECK(r.host().resetsSent(Thread::Main) == resets);
+
+    r.instance.resumeDevice();
+    r.idle();
+    CHECK(r.fake.called("process_main_thread"));
+    REQUIRE(types(r.fake.mainIn) == std::vector<uint16_t>{kReset, kButton});
+    CHECK(r.fake.mainIn[1].as<Button>().element_id == ids::kFaceEast);
+    CHECK(r.host().resetsSent(Thread::Main) == resets + 1);
+}
+
+TEST_CASE("embedded host: a thread gaining a route gets a RESET and the held state")
+{
+    Rig r([](Plugin &p) {
+        p.inputRoute = [](clap_id id, uint16_t) -> uint32_t { return id == ids::kL1 ? P : 0; };
+    });
+    r.activate();
+    r.process();
+    r.idle();
+    r.host().press(ids::kFaceSouth, true);
+    r.process();
+    r.idle();
+    r.fake.audioIn.clear();
+    r.fake.mainIn.clear();
+
+    r.fake.inputRoute = [](clap_id id, uint16_t) -> uint32_t {
+        return id == ids::kL1 ? P : id == ids::kFaceSouth ? P | M : 0;
+    };
+    r.fake.hw->routing_changed(r.fake.host);
+    r.idle();
+    r.process();
+    for (auto *events : {&r.fake.audioIn, &r.fake.mainIn}) {
+        REQUIRE(types(*events) == std::vector<uint16_t>{kReset, kButton});
+        CHECK((*events)[1].as<Button>().element_id == ids::kFaceSouth);
+        CHECK((*events)[1].as<Button>().pressed == 1);
+    }
+    // so the release which follows has its press
+    r.host().press(ids::kFaceSouth, false);
+    r.process();
+    r.idle();
+    for (auto *events : {&r.fake.audioIn, &r.fake.mainIn}) {
+        REQUIRE(types(*events) == std::vector<uint16_t>{kReset, kButton, kButton});
+        CHECK((*events)[2].as<Button>().pressed == 0);
+    }
+}
+
+TEST_CASE("embedded host: the halves of suspend and resume need their first half")
+{
+    Rig r;
+    r.fake.calls.clear();
+    r.host().suspendEnd();
+    CHECK(r.fake.calls.empty());
+    r.host().suspendBegin();
+    r.host().suspendEnd();
+    CHECK(r.fake.calls == std::vector<std::string>{"suspend", "visible 70 0"});
+    // still asleep, so this does nothing
+    r.host().resumeEnd();
+    CHECK(r.fake.calls.size() == 2);
+    r.host().resumeBegin();
+    r.host().resumeEnd();
+    r.host().resumeEnd();
+    CHECK(r.fake.calls ==
+          std::vector<std::string>{"suspend", "visible 70 0", "resume", "visible 70 1"});
+}
+
+TEST_CASE("embedded host: [main-thread] calls from another thread are reported by name")
+{
+    Rig r;
+    std::thread t([&] {
+        r.fake.hw->count_elements(r.fake.host, ids::kPanelMain);
+        r.fake.hw->count_elements(r.fake.host, ids::kPanelMain);
+        clap_color_t c{};
+        r.fake.hw->set_pixels(r.fake.host, ids::kStatusLed, 0, 1, &c);
+    });
+    t.join();
+    r.idle();
+    auto &d = r.host().diagnostics();
+    CHECK(d.offMainThread == 3);
+    auto has = [&](const std::string &s) {
+        return std::any_of(d.problems.begin(), d.problems.end(),
+                           [&](const std::string &p) { return p.find(s) != std::string::npos; });
+    };
+    CHECK(has("count_elements called from another thread 2 times"));
+    CHECK(has("set_pixels called from another thread 1 times"));
+}
+
+TEST_CASE("embedded host: anything written past damage_capacity is caught")
+{
+    // only x and y, which a check of width and height alone would miss
+    Rig r([](Plugin &p) { p.damagePastCapacity = true; });
+    r.host().tick();
+    CHECK(r.fake.renders == 1);
+    CHECK(r.host().diagnostics().guardViolations == 1);
+}
+
+TEST_CASE("embedded host: replayed events carry their RESET's time")
+{
+    Rig r;
+    r.activate();
+    r.process();
+    r.idle();
+    r.host().press(ids::kFaceSouth, true);
+    r.host().press(ids::kDpadUp, true);
+    r.process();
+    r.idle();
+    r.host().menuOpen(true);
+    r.process();
+    r.idle();
+    r.fake.audioIn.clear();
+    r.fake.mainIn.clear();
+    r.host().menuOpen(false);
+    r.process();
+    r.idle();
+    for (auto *events : {&r.fake.audioIn, &r.fake.mainIn}) {
+        REQUIRE(types(*events) == std::vector<uint16_t>{kReset, kButton, kButton, kFocus});
+        auto at = (*events)[0].as<Reset>().timestamp_ns;
+        CHECK((*events)[1].as<Button>().timestamp_ns == at);
+        CHECK((*events)[2].as<Button>().timestamp_ns == at);
+    }
 }

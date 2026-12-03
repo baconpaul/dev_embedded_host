@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "x11_platform.h"
 
 #include "core/poll_main_loop.h"
@@ -5,9 +19,17 @@
 
 #include <clap/ext/posix-fd-support.h>
 
+#include <X11/XKBlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/keysym.h>
+
+#ifdef DEH_HAVE_XSHM
+#include <X11/extensions/XShm.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -31,6 +53,39 @@ int onXError(Display *d, XErrorEvent *e)
     std::fprintf(stderr, "[host] x error: %s (request %d.%d)\n", text, e->request_code,
                  e->minor_code);
     return 0;
+}
+
+#ifdef DEH_HAVE_XSHM
+// a remote display refuses the attach; set while one is in flight
+int gShmOpcode = 0;
+bool gShmAttachFailed = false;
+
+int onShmAttachError(Display *d, XErrorEvent *e)
+{
+    if (e->request_code == gShmOpcode) {
+        gShmAttachFailed = true;
+        return 0;
+    }
+    return onXError(d, e);
+}
+#endif
+
+// left, middle or right; false for the wheel and extra buttons
+bool mouseButton(unsigned button, MouseButton &out)
+{
+    switch (button) {
+    case Button1:
+        out = MouseButton::Left;
+        return true;
+    case Button2:
+        out = MouseButton::Middle;
+        return true;
+    case Button3:
+        out = MouseButton::Right;
+        return true;
+    default:
+        return false;
+    }
 }
 
 void applySizeHints(Display *dpy, ::Window win, bool resizable, uint32_t width, uint32_t height)
@@ -70,7 +125,9 @@ class X11CanvasWindow : public CanvasWindow
     void paintIfDirty();
 
   private:
-    void makeImage();
+    void makeImage(int width, int height);
+    bool makeShmImage(Visual *visual, int depth, int width, int height);
+    void dropImage();
     void blit();
     void resized(int width, int height);
     void releaseKeys();
@@ -81,6 +138,9 @@ class X11CanvasWindow : public CanvasWindow
     ::Window win_{0};
     GC gc_{nullptr};
     XImage *image_{nullptr};
+#ifdef DEH_HAVE_XSHM
+    XShmSegmentInfo shm_{};
+#endif
     CanvasWindowListener *listener_;
     Canvas canvas_;
     bool resizable_;
@@ -160,6 +220,16 @@ class X11Platform : public Platform
             return false;
         }
         XSetErrorHandler(onXError);
+        // repeats arrive as presses alone; the release peek in handle() covers servers without it
+        Bool detectable = False;
+        XkbSetDetectableAutoRepeat(dpy_, True, &detectable);
+        // evdev numbering puts Up at 111; anything else falls back to keysyms
+        evdevKeycodes_ = XKeysymToKeycode(dpy_, XK_Up) == 111;
+#ifdef DEH_HAVE_XSHM
+        int firstEvent = 0, firstError = 0;
+        shmUsable_ = XShmQueryExtension(dpy_) &&
+                     XQueryExtension(dpy_, "MIT-SHM", &gShmOpcode, &firstEvent, &firstError);
+#endif
         wmProtocols_ = XInternAtom(dpy_, "WM_PROTOCOLS", False);
         wmDelete_ = XInternAtom(dpy_, "WM_DELETE_WINDOW", False);
         netWmName_ = XInternAtom(dpy_, "_NET_WM_NAME", False);
@@ -193,9 +263,31 @@ class X11Platform : public Platform
         return w;
     }
 
-    void setQuitHandler(std::function<void()> fn) override { quitHandler_ = std::move(fn); }
+    // x11 has no application quit request; signals reach the app directly
+    void setQuitHandler(std::function<void()>) override {}
 
     Display *display() const { return dpy_; }
+    KeyCode keyFor(XKeyEvent &e) const
+    {
+        return evdevKeycodes_ ? keyFromX11Keycode(e.keycode)
+                              : keyFromX11Keysym((uint32_t)XLookupKeysym(&e, 0));
+    }
+
+#ifdef DEH_HAVE_XSHM
+    bool shmUsable() const { return shmUsable_; }
+    // false, and no more tries, when the server cannot see our memory
+    bool attachShm(XShmSegmentInfo *info)
+    {
+        gShmAttachFailed = false;
+        auto previous = XSetErrorHandler(onShmAttachError);
+        XShmAttach(dpy_, info);
+        XSync(dpy_, False);
+        XSetErrorHandler(previous);
+        if (gShmAttachFailed)
+            shmUsable_ = false;
+        return !gShmAttachFailed;
+    }
+#endif
     Atom wmDelete() const { return wmDelete_; }
     Atom wmProtocols() const { return wmProtocols_; }
     void forget(::Window id)
@@ -279,7 +371,8 @@ class X11Platform : public Platform
         for (auto id : canvases)
             if (auto *w = findCanvas(id))
                 w->paintIfDirty();
-        return any;
+        // a paint's XSync may have queued events that poll will not see
+        return any || XEventsQueued(dpy_, QueuedAlready) > 0;
     }
 
     void dispatch(XEvent &e)
@@ -310,7 +403,10 @@ class X11Platform : public Platform
     Atom wmProtocols_{0}, wmDelete_{0}, netWmName_{0}, netWmPid_{0}, utf8_{0};
     std::map<::Window, X11Window *> windows_;
     std::map<::Window, X11CanvasWindow *> canvasWindows_;
-    std::function<void()> quitHandler_;
+    bool evdevKeycodes_{false};
+#ifdef DEH_HAVE_XSHM
+    bool shmUsable_{false};
+#endif
 };
 
 constexpr Time kDoubleClickMs = 400;
@@ -329,43 +425,109 @@ X11CanvasWindow::X11CanvasWindow(X11Platform &platform, const WindowSpec &spec,
     platform_.setTitle(win_, spec.title);
     applySizeHints(dpy_, win_, resizable_, (uint32_t)canvas_.width(), (uint32_t)canvas_.height());
     gc_ = XCreateGC(dpy_, win_, 0, nullptr);
-    makeImage();
+    makeImage(canvas_.width(), canvas_.height());
 }
 
 X11CanvasWindow::~X11CanvasWindow()
 {
     platform_.forget(win_);
-    if (image_) {
-        // the pixels belong to the canvas
-        image_->data = nullptr;
-        XDestroyImage(image_);
-    }
+    dropImage();
     if (gc_)
         XFreeGC(dpy_, gc_);
     XDestroyWindow(dpy_, win_);
     XFlush(dpy_);
 }
 
-void X11CanvasWindow::makeImage()
+void X11CanvasWindow::makeImage(int width, int height)
 {
-    if (image_) {
-        image_->data = nullptr;
-        XDestroyImage(image_);
-        image_ = nullptr;
-    }
+    dropImage();
     int screen = DefaultScreen(dpy_);
     Visual *visual = DefaultVisual(dpy_, screen);
     int depth = DefaultDepth(dpy_, screen);
     if (depth < 24 || visual->c_class != TrueColor || visual->red_mask != 0xff0000) {
         std::fprintf(stderr, "[host] canvas windows need a 24 bit TrueColor X visual\n");
+        canvas_.resize(width, height);
         return;
     }
+    if (makeShmImage(visual, depth, width, height))
+        return;
+    canvas_.resize(width, height);
     image_ = XCreateImage(dpy_, visual, (unsigned)depth, ZPixmap, 0,
                           reinterpret_cast<char *>(canvas_.data()), (unsigned)canvas_.width(),
                           (unsigned)canvas_.height(), 32, canvas_.strideBytes());
     // canvas words are native endian, and every platform we build for is little endian
     if (image_)
         image_->byte_order = LSBFirst;
+}
+
+bool X11CanvasWindow::makeShmImage(Visual *visual, int depth, int width, int height)
+{
+#ifdef DEH_HAVE_XSHM
+    if (!platform_.shmUsable())
+        return false;
+    // the image keeps a pointer to shm_ for XShmPutImage
+    shm_ = {};
+    XImage *img = XShmCreateImage(dpy_, visual, (unsigned)depth, ZPixmap, nullptr, &shm_,
+                                  (unsigned)width, (unsigned)height);
+    if (!img)
+        return false;
+    // the server reads the words as they lie, so they must match the canvas layout
+    if (img->bits_per_pixel != 32 || img->byte_order != LSBFirst) {
+        XDestroyImage(img);
+        return false;
+    }
+    shm_.shmid =
+        shmget(IPC_PRIVATE, (size_t)img->bytes_per_line * (size_t)img->height, IPC_CREAT | 0600);
+    if (shm_.shmid < 0) {
+        XDestroyImage(img);
+        shm_ = {};
+        return false;
+    }
+    auto *addr = static_cast<char *>(shmat(shm_.shmid, nullptr, 0));
+    if (addr == reinterpret_cast<char *>(-1)) {
+        shmctl(shm_.shmid, IPC_RMID, nullptr);
+        XDestroyImage(img);
+        shm_ = {};
+        return false;
+    }
+    shm_.shmaddr = addr;
+    shm_.readOnly = False;
+    bool attached = platform_.attachShm(&shm_);
+    // attachShm synced, so the server holds its own attach and the id can go now
+    shmctl(shm_.shmid, IPC_RMID, nullptr);
+    if (!attached) {
+        shmdt(addr);
+        XDestroyImage(img);
+        shm_ = {};
+        return false;
+    }
+    img->data = addr;
+    image_ = img;
+    canvas_ = Canvas(reinterpret_cast<uint32_t *>(addr), width, height, img->bytes_per_line);
+    return true;
+#else
+    return false;
+#endif
+}
+
+void X11CanvasWindow::dropImage()
+{
+    if (!image_)
+        return;
+#ifdef DEH_HAVE_XSHM
+    if (shm_.shmaddr) {
+        XShmDetach(dpy_, &shm_);
+        // the server must be done with the pixels before they go
+        XSync(dpy_, False);
+        canvas_ = Canvas();
+        shmdt(shm_.shmaddr);
+        shm_ = {};
+    }
+#endif
+    // the pixels belong to the canvas or the segment
+    image_->data = nullptr;
+    XDestroyImage(image_);
+    image_ = nullptr;
 }
 
 void X11CanvasWindow::setTitle(const std::string &title)
@@ -401,8 +563,7 @@ void X11CanvasWindow::resized(int width, int height)
 {
     if (width == canvas_.width() && height == canvas_.height())
         return;
-    canvas_.resize(width, height);
-    makeImage();
+    makeImage(width, height);
     dirty_ = true;
     if (listener_)
         listener_->onResized((uint32_t)width, (uint32_t)height);
@@ -412,6 +573,15 @@ void X11CanvasWindow::blit()
 {
     if (!image_ || !mapped_)
         return;
+#ifdef DEH_HAVE_XSHM
+    if (shm_.shmaddr) {
+        XShmPutImage(dpy_, win_, gc_, image_, 0, 0, 0, 0, (unsigned)canvas_.width(),
+                     (unsigned)canvas_.height(), False);
+        // the next paint writes the same memory the server is reading
+        XSync(dpy_, False);
+        return;
+    }
+#endif
     XPutImage(dpy_, win_, gc_, image_, 0, 0, 0, 0, (unsigned)canvas_.width(),
               (unsigned)canvas_.height());
     XFlush(dpy_);
@@ -484,17 +654,17 @@ void X11CanvasWindow::handle(XEvent &e)
             l->onFocus(false);
         break;
     case KeyPress: {
-        auto k = keyFromX11Keysym((uint32_t)XLookupKeysym(&e.xkey, 0));
+        auto k = platform_.keyFor(e.xkey);
         if (k == KeyCode::Unknown)
             break;
-        // with detectable auto repeat the server sends presses only
+        // detectable auto repeat sends a held key as presses alone
         bool repeat = keys_.press(k);
         if (l)
             l->onKey(k, true, repeat, mods(e.xkey.state));
         break;
     }
     case KeyRelease: {
-        auto k = keyFromX11Keysym((uint32_t)XLookupKeysym(&e.xkey, 0));
+        auto k = platform_.keyFor(e.xkey);
         if (k == KeyCode::Unknown)
             break;
         // classic auto repeat: a release and a press with the same time
@@ -521,7 +691,8 @@ void X11CanvasWindow::handle(XEvent &e)
                 l->onWheel(b.x, b.y, b.button == Button4 ? 1.0 : -1.0, mods(b.state));
             break;
         }
-        if (b.button > Button3)
+        MouseButton button;
+        if (!mouseButton(b.button, button))
             break;
         bool again = b.button == lastClickButton_ && b.time - lastClickTime_ < kDoubleClickMs &&
                      std::abs(b.x - lastClickX_) <= kDoubleClickSlop &&
@@ -531,27 +702,27 @@ void X11CanvasWindow::handle(XEvent &e)
         lastClickTime_ = b.time;
         lastClickX_ = b.x;
         lastClickY_ = b.y;
-        auto button = b.button == Button1   ? MouseButton::Left
-                      : b.button == Button2 ? MouseButton::Middle
-                                            : MouseButton::Right;
         if (l)
             l->onMouseDown(b.x, b.y, button, mods(b.state), clicks_);
         break;
     }
     case ButtonRelease: {
         auto &b = e.xbutton;
-        if (b.button > Button3)
+        MouseButton button;
+        if (!mouseButton(b.button, button))
             break;
-        auto button = b.button == Button1   ? MouseButton::Left
-                      : b.button == Button2 ? MouseButton::Middle
-                                            : MouseButton::Right;
         if (l)
             l->onMouseUp(b.x, b.y, button, mods(b.state));
         break;
     }
     case MotionNotify:
-        // only the newest position matters
-        while (XCheckTypedWindowEvent(dpy_, win_, MotionNotify, &e)) {
+        // only the newest position matters, but never one from after a release or press
+        while (XEventsQueued(dpy_, QueuedAfterReading)) {
+            XEvent next;
+            XPeekEvent(dpy_, &next);
+            if (next.type != MotionNotify || next.xmotion.window != win_)
+                break;
+            XNextEvent(dpy_, &e);
         }
         if (l)
             l->onMouseMove(e.xmotion.x, e.xmotion.y, mods(e.xmotion.state));

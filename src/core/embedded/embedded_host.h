@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_CORE_EMBEDDED_EMBEDDED_HOST_H
 #define DEH_CORE_EMBEDDED_EMBEDDED_HOST_H
 
@@ -51,6 +65,8 @@ enum class Thread : uint8_t
 // what the host noticed about the plugin's use of the extension; main thread
 struct Diagnostics
 {
+    // a null function in the plugin side, which is then ignored
+    uint32_t incompleteExtension{0};
     uint32_t routingBadFlags{0};
     uint32_t outputsBeforeDelivery{0};
     uint32_t invalidOutputs{0};
@@ -83,6 +99,8 @@ struct Diagnostics
     // self checks: the host must keep these at 0
     uint32_t eventsBeforeOptIn{0};
     uint32_t routingBeforeOptIn{0};
+    // a device bigger than the audio thread's fixed snapshot
+    uint32_t hostLimits{0};
     // the first few, as text
     std::vector<std::string> problems;
 };
@@ -140,7 +158,7 @@ class EmbeddedHost
     // [main] suspend(), then the caller stops processing, then suspendEnd()
     void suspendBegin();
     void suspendEnd();
-    // [main] resume(), then the caller restarts processing, then resumeEnd()
+    // [main] resume(), then resumeEnd(), then the caller restarts processing
     void resumeBegin();
     void resumeEnd();
     bool suspended() const { return suspended_; }
@@ -159,9 +177,7 @@ class EmbeddedHost
     bool press(clap_id element, bool down, double velocity = 1.0);
     bool encoderDelta(clap_id element, int32_t steps);
     bool setValue(clap_id element, double value);
-    bool setPosition(clap_id element, uint32_t position);
     bool setAxes(clap_id element, double x, double y, double z = 0);
-    bool setTouched(clap_id element, bool touched);
     // the host's own overlay in front of the main panel, taking its inputs and focus
     void menuOpen(bool open);
     bool menuIsOpen() const { return menuOpen_; }
@@ -197,12 +213,15 @@ class EmbeddedHost
 
     void addListener(Listener *l);
     void removeListener(Listener *l);
-    void setHousingColor(const std::string &hex) { device_.housingColor = hex; }
 
     // now on the clock timestamp_ns uses, not advancing while suspended; any thread
     uint64_t nowNs() const;
+    // tests step time by hand; set before the plugin is created, never changed while it runs
+    void setClockForTest(uint64_t (*clock)()) { testClock_ = clock; }
 
   private:
+    uint64_t rawClock() const;
+
     struct AudioItem
     {
         uint64_t seq;
@@ -219,10 +238,11 @@ class EmbeddedHost
         std::array<clap_id, kMaxPanels> unfocused{};
     };
     struct Display;
-    struct ClockState
+    struct OffMain
     {
-        uint64_t frozenAt{0};
-        uint64_t suspended{0};
+        std::atomic<const char *> name{nullptr};
+        std::atomic<uint32_t> count{0};
+        uint32_t reported{0};
     };
     // input types 0..7 and output types 16..18
     using InRoute = std::array<uint8_t, 8>;
@@ -235,11 +255,13 @@ class EmbeddedHost
     struct PluginCall;
 
     void resetState();
+    void checkCapacity();
     void startDelivery();
     void askRouting();
     void offerDisplays();
     void closeDisplays();
     void render(Display &d);
+    Display *displayFor(clap_id id) const;
     void setDisplaysVisible(bool visible);
 
     InputEvent stamp(uint16_t type, uint32_t size, bool live) const;
@@ -247,12 +269,15 @@ class EmbeddedHost
     void toAudio(const InputEvent &ev);
     void queueReset(Thread t, clap_id panel, bool replay);
     void queueFocus(Thread t, clap_id panel, bool focused);
-    void replay(Thread t, clap_id panel, const std::function<void(const InputEvent &)> &emit) const;
+    void replay(Thread t, clap_id panel, uint64_t now,
+                const std::function<void(const InputEvent &)> &emit) const;
     // the event of this type which states where an input is now, not live
     bool stateEvent(size_t index, uint16_t type, uint64_t now, InputEvent &ev) const;
     void publishSnapshot();
     void deliverMain();
     void finishInput();
+    // delivers the input's new state as a live event; velocity for a BUTTON
+    void inputChanged(size_t index, uint16_t type, double velocity = 1.0);
     void schedulePump();
     void syncCounters() const;
     clap_id menuPanel() const;
@@ -261,10 +286,11 @@ class EmbeddedHost
     bool validateOutput(const clap_event_header_t *ev, Thread from);
     void applyPixels(size_t index, uint32_t first, uint64_t count, const clap_color_t *colors,
                      bool fill);
-    void outputsTakenBack(size_t index);
+    void clearOutputs(size_t index);
+    // a plugin without the plugin side takes an output with its first event to it
+    void takeOver(size_t index);
     void stopRumble();
 
-    // host functions
     static uint32_t hostCountDevices(const clap_host_t *h);
     static bool hostGetDevice(const clap_host_t *h, uint32_t index,
                               clap_embedded_hardware_device_info_t *i);
@@ -306,11 +332,14 @@ class EmbeddedHost
     bool quitPending_{false};
     std::string quitReason_;
     bool suspended_{false};
+    bool resuming_{false};
     bool menuOpen_{false};
     bool shown_{true};
 
     std::vector<InRoute> inRoute_;
     std::vector<OutRoute> outRoute_;
+    // by element index: the plugin drives the output, not the host
+    std::vector<uint8_t> owned_;
     // per panel
     std::vector<uint8_t> focused_;
     std::vector<uint8_t> taken_;
@@ -319,6 +348,7 @@ class EmbeddedHost
     std::atomic<bool> audioResetPending_{false};
     uint64_t seq_{0};
     bool snapshotDirty_{false};
+    bool overflowed_{false};
     SpscQueue<AudioItem, 1024> toAudio_;
     TripleBuffer<AudioSnapshot> snapshot_;
     SpscByteQueue<65536> fromAudio_;
@@ -353,12 +383,14 @@ class EmbeddedHost
     bool logProblems_{true};
     uint32_t logged_{0};
     std::atomic<uint32_t> offMain_{0};
+    std::array<OffMain, 32> offMainBy_{};
     std::atomic<uint32_t> badFrameRequests_{0};
     std::atomic<uint32_t> earlyRequests_{0};
-    uint32_t reportedOffMain_{0}, reportedBadFrames_{0}, reportedRefused_{0};
+    uint32_t reportedBadFrames_{0}, reportedRefused_{0};
 
-    std::array<ClockState, 2> clock_{};
-    std::atomic<int> clockSlot_{0};
+    // frozen time with kFrozen set, else rawClock() minus this is now; one word, never torn
+    std::atomic<uint64_t> clock_{0};
+    uint64_t (*testClock_)(){nullptr};
     std::shared_ptr<int> alive_{std::make_shared<int>(0)};
 };
 

@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "validate.h"
 
 #include "report.h"
@@ -6,8 +20,10 @@
 #include "core/plugin_library.h"
 #include "core/poll_main_loop.h"
 
+#include <condition_variable>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -73,29 +89,64 @@ class Checks
     uint32_t passes_{0}, warns_{0}, fails_{0};
 };
 
-// process() on a thread of its own, as a host's audio callback would
+// process() on one thread of its own, as a host's audio callback would
 class AudioDriver
 {
   public:
-    explicit AudioDriver(PluginInstance &inst) : inst_(inst), left_(kBlock), right_(kBlock) {}
+    explicit AudioDriver(PluginInstance &inst)
+        : inst_(inst), left_(kBlock), right_(kBlock), worker_([this] { work(); })
+    {}
+    ~AudioDriver()
+    {
+        {
+            std::lock_guard<std::mutex> g(m_);
+            quit_ = true;
+        }
+        cv_.notify_all();
+        worker_.join();
+    }
+    AudioDriver(const AudioDriver &) = delete;
+    AudioDriver &operator=(const AudioDriver &) = delete;
 
+    // returns when the worker has processed them
     void run(int blocks)
     {
-        std::thread t([this, blocks] {
-            float *outs[2] = {left_.data(), right_.data()};
-            AudioBlock b;
-            b.outputs = outs;
-            b.outputChannels = 2;
-            b.frames = kBlock;
-            for (int i = 0; i < blocks; ++i)
-                inst_.process(b);
-        });
-        t.join();
+        std::unique_lock<std::mutex> l(m_);
+        pending_ = blocks;
+        cv_.notify_all();
+        cv_.wait(l, [this] { return pending_ == 0; });
     }
 
   private:
+    void work()
+    {
+        float *outs[2] = {left_.data(), right_.data()};
+        AudioBlock b;
+        b.outputs = outs;
+        b.outputChannels = 2;
+        b.frames = kBlock;
+        std::unique_lock<std::mutex> l(m_);
+        for (;;) {
+            cv_.wait(l, [this] { return quit_ || pending_ > 0; });
+            if (quit_)
+                return;
+            int blocks = pending_;
+            l.unlock();
+            for (int i = 0; i < blocks; ++i)
+                inst_.process(b);
+            l.lock();
+            pending_ = 0;
+            cv_.notify_all();
+        }
+    }
+
     PluginInstance &inst_;
     std::vector<float> left_, right_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    int pending_{0};
+    bool quit_{false};
+    std::thread worker_;
 };
 
 bool hasFeature(const clap_plugin_descriptor_t *d, const char *feature)
@@ -109,6 +160,32 @@ bool hasFeature(const clap_plugin_descriptor_t *d, const char *feature)
 std::string plural(uint32_t n, const char *what)
 {
     return std::to_string(n) + " " + what + (n == 1 ? "" : "s");
+}
+
+uint32_t problemCount(const Diagnostics &d)
+{
+    return d.incompleteExtension + d.routingBadFlags + d.outputsBeforeDelivery + d.invalidOutputs +
+           d.pixelsSizeMismatch + d.unknownElements + d.unroutedOutputs + d.refusedOutputs +
+           d.setPixelsRejected + d.setPixelsBeforeDelivery + d.badFrameRequests +
+           d.badPreferredApi + d.badQueries + d.badRenderResult + d.badDamage + d.guardViolations +
+           d.offMainThread + d.reentrantCalls + d.requestsBeforeDelivery + d.eventsBeforeOptIn +
+           d.routingBeforeOptIn + d.hostLimits;
+}
+
+// the plugin's lights lit and motors running, which suspend should have stopped
+uint32_t outputsLit(EmbeddedHost &host, const embedded::Device &device)
+{
+    uint32_t lit = 0;
+    std::vector<clap_color_t> px;
+    for (auto &e : device.elements) {
+        if (!host.pluginOwns(e.id))
+            continue;
+        if (host.shownPixels(e.id, px))
+            for (auto &c : px)
+                lit += c.alpha != 0;
+        lit += host.rumbleIntensity(e.id) > 0;
+    }
+    return lit;
 }
 } // namespace
 
@@ -148,39 +225,61 @@ int runValidation(const clap_plugin_factory_t *factory, const clap_plugin_descri
     std::fprintf(out, "\nvalidate: %s (%s) on %s %s\n", desc->name, desc->id, device.info.vendor,
                  device.info.product);
 
-    c.pass("struct layout",
-           "events " + std::to_string(sizeof(clap_embedded_hardware_event_button_t)) + "/" +
-               std::to_string(sizeof(clap_embedded_hardware_event_axis_t)) + " bytes, PIXELS " +
-               std::to_string(sizeof(clap_embedded_hardware_event_pixels_t)) +
-               " + 4 per colour, as the header fixes on every ABI");
-
     bool ext = inst->extension(CLAP_EXT_EMBEDDED_HARDWARE) != nullptr;
     bool feature = hasFeature(desc, CLAP_PLUGIN_FEATURE_EMBEDDED_HARDWARE);
     bool optedInInit = host.optedIn();
     AudioDriver audio(*inst);
+
+    auto finishWith = [&](bool checkDestroy) {
+        if (inst->active()) {
+            inst->requestStopProcessing();
+            audio.run(1);
+        }
+        std::vector<clap_id> open;
+        for (auto id : host.displayIds()) {
+            EmbeddedHost::DisplayView v;
+            if (host.display(id, v) && v.claimed)
+                open.push_back(id);
+        }
+        uint32_t problemsBefore = problemCount(host.diagnostics());
+        inst->deactivate();
+        inst->destroy();
+        if (!checkDestroy)
+            return c.finish();
+        auto after = host.diagnostics();
+        uint32_t stillOpen = 0, stillOwned = 0;
+        for (auto id : open) {
+            EmbeddedHost::DisplayView v;
+            stillOpen += host.display(id, v) && v.claimed;
+        }
+        for (auto &e : device.elements)
+            stillOwned += host.pluginOwns(e.id);
+        uint32_t problems = problemCount(after) - problemsBefore;
+        if (stillOpen || stillOwned)
+            c.fail("destroy", plural(stillOpen, "display") + " still open and " +
+                                  plural(stillOwned, "output") + " still the plugin's");
+        else if (problems)
+            c.fail("destroy",
+                   plural(problems, "problem") + " during destroy, the last " +
+                       (after.problems.empty() ? std::string("unknown") : after.problems.back()));
+        else
+            c.pass("destroy", plural((uint32_t)open.size(), "display") +
+                                  " closed and every output taken back, without a problem");
+        return c.finish();
+    };
+
     AudioConfig config;
     config.sampleRate = 48000;
     config.maxFrames = kBlock;
-    bool active = inst->activate(config, err);
-    if (!active)
+    if (!inst->activate(config, err)) {
         c.fail("activate", err);
+        return finishWith(false);
+    }
     // a plugin may ask for the space later than init
     audio.run(2);
     inst->idle();
     audio.run(2);
     inst->idle();
-
-    auto finishWith = [&](bool reportDestroy) {
-        if (inst->active()) {
-            inst->requestStopProcessing();
-            audio.run(1);
-        }
-        inst->deactivate();
-        inst->destroy();
-        if (reportDestroy)
-            c.pass("destroy", "displays closed and the lights taken back first");
-        return c.finish();
-    };
 
     if (!ext && !host.optedIn()) {
         if (feature)
@@ -211,6 +310,11 @@ int runValidation(const clap_plugin_factory_t *factory, const clap_plugin_descri
     else
         c.pass("descriptor feature", "embedded-hardware");
 
+    auto d = host.diagnostics();
+    if (ext)
+        c.expectNone("plugin side", d.incompleteExtension, d, "is null",
+                     "every function of clap_plugin_embedded_hardware is set");
+
     if (!host.optedIn()) {
         c.fail("opt in", "offers the plugin side but never asked the event registry for the space, "
                          "so it gets no events");
@@ -219,13 +323,12 @@ int runValidation(const clap_plugin_factory_t *factory, const clap_plugin_descri
     c.pass("opt in", optedInInit ? "asked the event registry for the space in init()"
                                  : "asked the event registry for the space after init()");
 
-    auto d = host.diagnostics();
+    d = host.diagnostics();
     if (d.eventsBeforeOptIn || d.routingBeforeOptIn)
         c.fail("host gating", "the host sent events or asked routing before the opt in");
     else
         c.pass("host gating", "no event and no routing call before the opt in and init()");
 
-    // routing
     uint32_t asked = 0, toProcess = 0, toMain = 0, dropped = 0;
     for (auto &e : device.elements)
         for (auto t : embedded::inputEventTypes(e)) {
@@ -246,13 +349,12 @@ int runValidation(const clap_plugin_factory_t *factory, const clap_plugin_descri
                          std::to_string(dropped) + " dropped; " + std::to_string(taken) + " of " +
                          std::to_string(outputs) + " outputs taken";
     c.expectNone("routing", d.routingBadFlags, d, "route bits", routes);
-    if (!host.hasPluginSide())
+    if (!ext)
         c.pass("plugin side", "not offered: the header's defaults apply, BUTTON, SWITCH, VALUE, "
                               "DELTA and TOUCH to process(), every output from both threads");
     else if (toProcess + toMain == 0)
         c.warn("routing", "every input routed 0: the plugin hears nothing");
 
-    // displays
     const std::string pixelsApi = CLAP_EMBEDDED_HARDWARE_DISPLAY_API_PIXELS;
     for (auto id : host.displayIds()) {
         EmbeddedHost::DisplayView v;
@@ -294,14 +396,15 @@ int runValidation(const clap_plugin_factory_t *factory, const clap_plugin_descri
                          "rendered after set_visible(true), nothing written outside the buffer");
     }
 
-    // delivery and scripted inputs
     audio.run(2);
     inst->idle();
     if (host.resetsSent(Thread::Process) < 1)
         c.fail("reset on process", "no RESET reached process() when delivery started");
     else
         c.pass("reset on process", "RESET for every panel at the first process()");
-    if (host.hasPluginSide()) {
+    // RESET goes to a thread which gets any event of the panel
+    bool mainGetsInputs = host.hasPluginSide() && toMain;
+    if (mainGetsInputs) {
         if (host.resetsSent(Thread::Main) < 1)
             c.fail("reset on main", "no RESET reached process_main_thread()");
         else
@@ -388,13 +491,18 @@ int runValidation(const clap_plugin_factory_t *factory, const clap_plugin_descri
             c.pass("process_main_thread", plural(idleCalls, "call") + " in 8 idle passes");
     }
 
-    // suspend and resume
     uint32_t rendersAwake = host.diagnostics().renders;
     inst->suspendDevice([&] { audio.run(1); });
+    uint32_t litAsleep = 0, shownAsleep = 0;
     for (int i = 0; i < 4; ++i) {
         audio.run(1);
         inst->idle();
         host.tick();
+        litAsleep += outputsLit(host, device);
+        for (auto id : host.displayIds()) {
+            EmbeddedHost::DisplayView v;
+            shownAsleep += host.display(id, v) && v.visible;
+        }
     }
     uint32_t rendersAsleep = host.diagnostics().renders - rendersAwake;
     uint32_t mainResets = host.resetsSent(Thread::Main);
@@ -406,8 +514,12 @@ int runValidation(const clap_plugin_factory_t *factory, const clap_plugin_descri
     d = host.diagnostics();
     if (rendersAsleep)
         c.fail("suspend", "the host rendered while suspended");
+    else if (litAsleep)
+        c.fail("suspend", "the plugin's lights or rumble stayed on while suspended");
+    else if (shownAsleep)
+        c.fail("suspend", "a display stayed visible while suspended");
     else if (host.resetsSent(Thread::Process) <= audioResets ||
-             (host.hasPluginSide() && host.resetsSent(Thread::Main) <= mainResets))
+             (mainGetsInputs && host.resetsSent(Thread::Main) <= mainResets))
         c.fail("resume", "no RESET after resume");
     else if (claimed && d.renders <= rendersAwake)
         c.fail("resume", "no render after the display was shown again");
@@ -415,7 +527,6 @@ int runValidation(const clap_plugin_factory_t *factory, const clap_plugin_descri
         c.pass("suspend/resume", "lights off and displays hidden while asleep, RESET on each "
                                  "thread and a render after resume");
 
-    // the outputs everything above produced
     d = host.diagnostics();
     c.expectNone("outputs before delivery", d.outputsBeforeDelivery + d.setPixelsBeforeDelivery, d,
                  "before output_routing", "none", true);

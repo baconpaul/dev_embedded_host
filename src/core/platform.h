@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_CORE_PLATFORM_H
 #define DEH_CORE_PLATFORM_H
 
@@ -81,8 +95,7 @@ class CanvasWindowListener
 {
   public:
     virtual ~CanvasWindowListener() = default;
-    // draw the whole frame; the canvas is the content size times scale and keeps the last
-    // frame; scale is 1 unless the window asked for highResolution
+    // draw the whole frame at content size times scale; scale is 1 without highResolution
     virtual void paint(Canvas &canvas, double scale) = 0;
     // clicks counts 1, 2, ... for multi clicks
     virtual void onMouseDown(int x, int y, MouseButton button, uint32_t mods, int clicks) {}

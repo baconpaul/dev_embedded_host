@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_CANVAS_CANVAS_H
 #define DEH_CANVAS_CANVAS_H
 
@@ -40,7 +54,7 @@ struct Rect
     bool empty() const { return w <= 0 || h <= 0; }
     bool contains(int px, int py) const
     {
-        return px >= x && py >= y && px < right() && py < bottom();
+        return px >= x && py >= y && (int64_t)px < (int64_t)x + w && (int64_t)py < (int64_t)y + h;
     }
     Rect intersect(const Rect &o) const;
     Rect inset(int d) const { return {x + d, y + d, w - 2 * d, h - 2 * d}; }
@@ -60,8 +74,13 @@ class Canvas
     Canvas() = default;
     // owns a zeroed buffer
     Canvas(int width, int height);
-    // draws into the caller's buffer, which must outlive the canvas
+    // draws into the caller's buffer, which must outlive the canvas; a stride under a row is empty
     Canvas(uint32_t *pixels, int width, int height, int strideBytes);
+    // a copy of an owned canvas owns its own pixels; a borrowed one borrows the same buffer
+    Canvas(const Canvas &o);
+    Canvas &operator=(const Canvas &o);
+    Canvas(Canvas &&o) noexcept;
+    Canvas &operator=(Canvas &&o) noexcept;
 
     // owned canvases only; contents are zeroed
     void resize(int width, int height);
@@ -97,8 +116,7 @@ class Canvas
 
     void fillCircle(int cx, int cy, int radius, Color c);
     void strokeCircle(int cx, int cy, int radius, Color c, int thickness = 1);
-    // a ring segment: angles in degrees clockwise from 12 o'clock, as LED rings count them;
-    // thickness >= radius fills a pie slice
+    // degrees clockwise from 12 o'clock as LED rings count; thickness >= radius fills a pie slice
     void arc(int cx, int cy, int radius, int thickness, double startDeg, double sweepDeg, Color c);
     // the point at radius and angle, same convention as arc
     static void polar(int cx, int cy, double radius, double deg, int &x, int &y);
@@ -114,8 +132,7 @@ class Canvas
     void blitScaled(const uint32_t *src, int srcWidth, int srcHeight, int srcStrideBytes,
                     const Rect &dst);
 
-    // 8x8 font, printable ascii; anything else draws as '?', a utf-8 sequence as one '?'
-    // returns the x after the last glyph
+    // 8x8 printable ascii, any other character or bad utf-8 as '?'; returns the x after
     int text(int x, int y, std::string_view s, Color c, int scale = 1);
     void text(const Rect &box, std::string_view s, Color c, int scale = 1, Align h = Align::Centre,
               Align v = Align::Centre);
@@ -123,6 +140,7 @@ class Canvas
     static int lineHeight(int scale = 1) { return 8 * scale; }
 
   private:
+    bool ownsPixels() const;
     void glyph(int x, int y, uint8_t ch, Color c, int scale);
     void roundRect(const Rect &r, int radius, Color c, int thickness);
 

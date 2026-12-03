@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "platform/key_maps.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -84,23 +98,84 @@ TEST_CASE("x11 keysyms map to keys")
     CHECK(keyFromX11Keysym(0xffe3) == KeyCode::Unknown);
 }
 
-TEST_CASE("both key tables reach every key")
+TEST_CASE("x11 keycodes map by position like the mac table")
+{
+    // evdev + 8, the same on qwerty, azerty and dvorak
+    CHECK(keyFromX11Keycode(9) == KeyCode::Escape);
+    CHECK(keyFromX11Keycode(10) == KeyCode::Digit1);
+    CHECK(keyFromX11Keycode(11) == KeyCode::Digit2);
+    CHECK(keyFromX11Keycode(19) == KeyCode::Digit0);
+    CHECK(keyFromX11Keycode(24) == KeyCode::Q);
+    CHECK(keyFromX11Keycode(25) == KeyCode::W);
+    CHECK(keyFromX11Keycode(38) == KeyCode::A);
+    CHECK(keyFromX11Keycode(52) == KeyCode::Z);
+    CHECK(keyFromX11Keycode(23) == KeyCode::Tab);
+    CHECK(keyFromX11Keycode(22) == KeyCode::Backspace);
+    CHECK(keyFromX11Keycode(36) == KeyCode::Return);
+    CHECK(keyFromX11Keycode(104) == KeyCode::Return);
+    CHECK(keyFromX11Keycode(65) == KeyCode::Space);
+    CHECK(keyFromX11Keycode(50) == KeyCode::LeftShift);
+    CHECK(keyFromX11Keycode(62) == KeyCode::RightShift);
+    CHECK(keyFromX11Keycode(34) == KeyCode::LeftBracket);
+    CHECK(keyFromX11Keycode(35) == KeyCode::RightBracket);
+    CHECK(keyFromX11Keycode(51) == KeyCode::Backslash);
+    CHECK(keyFromX11Keycode(59) == KeyCode::Comma);
+    CHECK(keyFromX11Keycode(60) == KeyCode::Period);
+    CHECK(keyFromX11Keycode(61) == KeyCode::Slash);
+    CHECK(keyFromX11Keycode(67) == KeyCode::F1);
+    CHECK(keyFromX11Keycode(71) == KeyCode::F5);
+    CHECK(keyFromX11Keycode(76) == KeyCode::F10);
+    CHECK(keyFromX11Keycode(95) == KeyCode::F11);
+    CHECK(keyFromX11Keycode(96) == KeyCode::F12);
+    CHECK(keyFromX11Keycode(111) == KeyCode::Up);
+    CHECK(keyFromX11Keycode(113) == KeyCode::Left);
+    CHECK(keyFromX11Keycode(114) == KeyCode::Right);
+    CHECK(keyFromX11Keycode(116) == KeyCode::Down);
+    CHECK(keyFromX11Keycode(37) == KeyCode::Unknown);
+    CHECK(keyFromX11Keycode(0) == KeyCode::Unknown);
+    CHECK(keyFromX11Keycode(255) == KeyCode::Unknown);
+}
+
+TEST_CASE("every key table reaches every key")
 {
     auto mac = coverage(0, 0x7f, [](uint32_t c) { return keyFromMacKeyCode((uint16_t)c); });
-    std::map<KeyCode, int> x11;
+    auto x11 = coverage(0, 0xff, keyFromX11Keycode);
+    std::map<KeyCode, int> keysyms;
     for (auto &[k, n] : coverage(0x20, 0x7e, keyFromX11Keysym))
-        x11[k] += n;
+        keysyms[k] += n;
     for (auto &[k, n] : coverage(0xfe00, 0xffff, keyFromX11Keysym))
-        x11[k] += n;
+        keysyms[k] += n;
     for (int i = 1; i < (int)KeyCode::Count; ++i) {
         auto k = (KeyCode)i;
         INFO("key " << keyName(k));
         CHECK(mac[k] >= 1);
         CHECK(x11[k] >= 1);
+        CHECK(keysyms[k] >= 1);
     }
-    // letters and digits each come from one mac code
-    for (int i = (int)KeyCode::A; i <= (int)KeyCode::Digit9; ++i)
+    // letters and digits each come from one physical key
+    for (int i = (int)KeyCode::A; i <= (int)KeyCode::Digit9; ++i) {
         CHECK(mac[(KeyCode)i] == 1);
+        CHECK(x11[(KeyCode)i] == 1);
+    }
+}
+
+TEST_CASE("mac and x11 put a key at the same position")
+{
+    // kVK code and evdev + 8 for the same physical key on an ansi board
+    struct Pair
+    {
+        uint16_t mac;
+        uint32_t x11;
+    };
+    Pair pairs[] = {{0x00, 38}, {0x0C, 24}, {0x0D, 25}, {0x06, 52},  {0x12, 10},
+                    {0x13, 11}, {0x1D, 19}, {0x21, 34}, {0x1E, 35},  {0x24, 36},
+                    {0x30, 23}, {0x31, 65}, {0x35, 9},  {0x38, 50},  {0x3C, 62},
+                    {0x7A, 67}, {0x60, 71}, {0x6F, 96}, {0x7B, 113}, {0x7E, 111}};
+    for (auto &p : pairs) {
+        INFO("mac " << p.mac << " x11 " << p.x11);
+        CHECK(keyFromMacKeyCode(p.mac) == keyFromX11Keycode(p.x11));
+        CHECK(keyFromMacKeyCode(p.mac) != KeyCode::Unknown);
+    }
 }
 
 TEST_CASE("key names and digits")

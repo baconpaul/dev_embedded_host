@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "app/handheld_view.h"
 #include "core/plugin_instance.h"
 #include "core/plugin_library.h"
@@ -6,9 +20,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
-#include <chrono>
 #include <cmath>
-#include <thread>
 #include <vector>
 
 using namespace deh;
@@ -17,6 +29,13 @@ using Catch::Approx;
 
 namespace
 {
+constexpr uint64_t kBlockNs = 256ull * 1000000000ull / 48000;
+uint64_t fakeNs = 1000000000ull;
+uint64_t fakeClock()
+{
+    return fakeNs;
+}
+
 class HeadlessWindow : public CanvasWindow
 {
   public:
@@ -61,7 +80,7 @@ class HeadlessPlatform : public Platform
     PollMainLoop loop_;
 };
 
-// the saw filter behind the handheld view, audio and main thread driven by hand
+// the saw filter behind the handheld view, audio, main thread and time driven by hand
 struct Rig
 {
     HeadlessPlatform platform;
@@ -77,6 +96,7 @@ struct Rig
         library = PluginLibrary::open(DEH_SAW_FILTER_PATH, err);
         REQUIRE(library);
         instance = std::make_unique<PluginInstance>(platform.loop());
+        instance->embedded().setClockForTest(&fakeClock);
         REQUIRE(instance->create(*library, library->find(""), err));
         AudioConfig c;
         c.sampleRate = 48000;
@@ -109,6 +129,7 @@ struct Rig
     void step(int n = 1)
     {
         for (int i = 0; i < n; ++i) {
+            fakeNs += kBlockNs;
             process();
             instance->idle();
             host().tick();
@@ -347,10 +368,11 @@ TEST_CASE("handheld on the saw filter: START rumbles, shaking the case until it 
     CHECK((m.shakeX != 0 || m.shakeY != 0));
     r.view->onKey(KeyCode::Return, false, false, 0);
     // the motor runs 120 ms
-    for (int i = 0; i < 40 && r.host().rumbleIntensity(ids::kRumble) > 0; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        r.step();
-    }
+    fakeNs += 90000000ull;
+    r.step();
+    CHECK(r.host().rumbleIntensity(ids::kRumble) > 0);
+    fakeNs += 40000000ull;
+    r.step();
     CHECK(r.host().rumbleIntensity(ids::kRumble) == 0);
     m = r.view->model();
     CHECK(m.shakeX == 0);
@@ -428,4 +450,25 @@ TEST_CASE("handheld on the saw filter: a stick follows a drag and springs back")
     CHECK(r.host().inputState(ids::kStickLClick)->pressed);
     r.view->onMouseUp(cx, cy, MouseButton::Right, 0);
     CHECK_FALSE(r.host().inputState(ids::kStickLClick)->pressed);
+}
+
+TEST_CASE("handheld on the saw filter: losing focus lets go of keys, buttons and sticks")
+{
+    Rig r;
+    r.step(2);
+    r.view->onKey(KeyCode::X, true, false, 0);
+    r.view->onKey(KeyCode::G, true, false, 0);
+    auto b = r.centreOf(ids::kFaceSouth);
+    r.view->onMouseDown(b.x + b.w / 2, b.y + b.h / 2, MouseButton::Left, 0, 1);
+    REQUIRE(r.host().inputState(ids::kFaceEast)->pressed);
+    REQUIRE(r.host().inputState(ids::kFaceSouth)->pressed);
+    REQUIRE(r.host().inputState(ids::kStickL)->axes[1] == -1.0);
+
+    // the releases happen in another app, so only the focus change arrives
+    r.view->onFocus(false);
+    CHECK_FALSE(r.host().inputState(ids::kFaceEast)->pressed);
+    CHECK_FALSE(r.host().inputState(ids::kFaceSouth)->pressed);
+    CHECK(r.host().inputState(ids::kStickL)->axes[1] == 0);
+    r.view->onFocus(true);
+    CHECK_FALSE(r.host().inputState(ids::kFaceEast)->pressed);
 }

@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_APP_CLAP_GUI_VIEW_H
 #define DEH_APP_CLAP_GUI_VIEW_H
 
@@ -21,7 +35,6 @@ class ClapGuiView : public WindowListener, public PluginInstance::GuiHandler
     bool open(std::string &err);
     // destroys the plugin gui, then the window; safe to call twice
     void close();
-    bool isOpen() const { return created_; }
     bool floating() const { return floating_; }
 
     void onCloseRequested() override;
@@ -45,6 +58,8 @@ class ClapGuiView : public WindowListener, public PluginInstance::GuiHandler
     bool created_{false};
     bool floating_{false};
     uint32_t width_{0}, height_{0};
+    // false once destroyed, for work posted to the loop
+    std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
 };
 
 } // namespace deh

@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "app.h"
 
 #include "clap_gui_view.h"
@@ -13,7 +27,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -65,6 +81,18 @@ int runPrint(const Options &o)
     }
     printPluginReport(session.plugin(), stdout);
     session.shutdown();
+    return 0;
+}
+
+int runList(const Options &o)
+{
+    std::string err;
+    auto lib = PluginLibrary::open(o.pluginPath, err);
+    if (!lib) {
+        std::fprintf(stderr, "dev_embedded_host: %s\n", err.c_str());
+        return 1;
+    }
+    printPluginList(*lib, stdout);
     return 0;
 }
 
@@ -151,12 +179,17 @@ bool startAudio(Session &session, const Options &o, const NativeServices &servic
 
     if (o.audio == Options::Audio::Native) {
         auto backend = services.makeAudio ? services.makeAudio() : nullptr;
-        if (!backend)
+        if (!backend) {
             std::fprintf(stderr, "[host] no native audio on this platform, using null\n");
-        else if (session.startAudio(std::move(backend), request, err))
+        } else if (session.startAudio(std::move(backend), request, err)) {
             return true;
-        else
+        } else if (session.audioStartFailure() == AudioStartFailure::Plugin) {
+            // the null backend would activate the plugin the same way
+            std::fprintf(stderr, "dev_embedded_host: audio: %s\n", err.c_str());
+            return false;
+        } else {
             std::fprintf(stderr, "[host] native audio failed (%s), using null\n", err.c_str());
+        }
     }
     if (!session.startAudio(makeNullAudioBackend(), request, err)) {
         std::fprintf(stderr, "dev_embedded_host: audio: %s\n", err.c_str());
@@ -192,8 +225,8 @@ int runViews(const Options &o, const NativeServices &services)
     std::printf("audio: %s, device \"%s\", %g Hz, max block %u\n",
                 session.audioBackend() ? session.audioBackend()->name() : "?", cfg.device.c_str(),
                 cfg.sampleRate, cfg.maxFrames);
-    if (cfg.sampleRate != o.sampleRate || cfg.maxFrames != o.blockSize)
-        std::printf("audio: asked for %g Hz, block %u\n", o.sampleRate, o.blockSize);
+    if (auto note = audioRequestNote(o, cfg.sampleRate, cfg.maxFrames); !note.empty())
+        std::printf("audio: %s\n", note.c_str());
     startMidi(session, o, services);
     std::fflush(stdout);
 
@@ -287,7 +320,9 @@ int runViews(const Options &o, const NativeServices &services)
     std::fflush(stdout);
 
     if (o.runForSeconds > 0)
-        loop.addTimer((uint32_t)(o.runForSeconds * 1000.0), quit);
+        loop.addTimer((uint32_t)std::clamp(std::llround(o.runForSeconds * 1000.0), 1LL,
+                                           (long long)UINT32_MAX),
+                      quit);
     gInterrupted = 0;
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
@@ -330,25 +365,26 @@ int runApp(int argc, char **argv, const NativeServices &services)
     }
     o.pluginPath = expandHome(o.pluginPath, std::getenv("HOME"));
 
-    if (o.validate)
-        return runValidation(o.pluginPath, o.pluginId, deviceFor(o), stdout);
+    if (!o.list && !o.print && !o.printPresets)
+        return runViews(o, services);
 
-    if (o.list) {
-        auto lib = PluginLibrary::open(o.pluginPath, err);
-        if (!lib) {
-            std::fprintf(stderr, "dev_embedded_host: %s\n", err.c_str());
-            return 1;
-        }
-        printPluginList(*lib, stdout);
-        if (!o.print)
-            return 0;
-    }
-    if (o.print)
-        return runPrint(o);
-    if (o.printPresets)
-        return runPrintPresets(o);
-
-    return runViews(o, services);
+    // each mode opens the bundle and closes it again, so entry init never runs twice at once
+    int result = 0;
+    auto run = [&](bool asked, auto fn) {
+        if (!asked)
+            return;
+        int r = fn(o);
+        if (result == 0)
+            result = r;
+    };
+    run(o.list, runList);
+    run(o.validate, [](const Options &v) {
+        return runValidation(v.pluginPath, v.pluginId, deviceFor(v), stdout);
+    });
+    // validate prints the report itself
+    run(o.print && !o.validate, runPrint);
+    run(o.printPresets, runPrintPresets);
+    return result;
 }
 
 } // namespace deh

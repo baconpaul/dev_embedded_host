@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "dsp.h"
 
 #include <algorithm>
@@ -12,6 +26,9 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr int kChunk = 16;
 constexpr double kVoiceGain = 0.25;
 constexpr double kSilent = 1e-4;
+// svf damping from no resonance to full; 0.125 is a Q of 8, which rings without screaming
+constexpr double kDampingOpen = 1.4142;
+constexpr double kDampingFull = 0.125;
 
 double polyBlep(double t, double dt)
 {
@@ -41,7 +58,6 @@ void Synth::reset()
 {
     for (auto &v : voices_)
         v = Voice{};
-    endedCount_ = 0;
 }
 
 void Synth::setParam(clap_id id, double value)
@@ -96,7 +112,7 @@ void Synth::noteOn(int key, double velocity, int32_t noteId, int16_t port, int16
             if ((pass == 1 || !v.gate) && (!slot || v.age < slot->age))
                 slot = &v;
     if (slot->active)
-        endVoice(*slot);
+        endVoice(*slot, 0);
 
     auto &v = *slot;
     v = Voice{};
@@ -111,29 +127,35 @@ void Synth::noteOn(int key, double velocity, int32_t noteId, int16_t port, int16
     v.age = ++counter_;
 }
 
-void Synth::noteOff(int key, int16_t channel, int32_t noteId)
+bool Synth::match(const Voice &v, int32_t noteId, int16_t port, int16_t channel, int16_t key)
 {
-    for (auto &v : voices_) {
-        if (!v.active || !v.gate || v.key != key)
-            continue;
-        if (channel >= 0 && v.channel != channel)
-            continue;
-        if (noteId >= 0 && v.noteId >= 0 && v.noteId != noteId)
-            continue;
-        v.gate = false;
-    }
+    if (!v.active)
+        return false;
+    // a host's wildcard channel must not let go of the face buttons' notes
+    if (v.channel == kInternalChannel && channel != kInternalChannel)
+        return false;
+    return (noteId < 0 || v.noteId == noteId) && (port < 0 || v.port == port) &&
+           (channel < 0 || v.channel == channel) && (key < 0 || v.key == key);
 }
 
-void Synth::releaseAll()
+void Synth::release(int32_t noteId, int16_t port, int16_t channel, int16_t key)
 {
     for (auto &v : voices_)
-        v.gate = false;
+        if (match(v, noteId, port, channel, key))
+            v.gate = false;
 }
 
-void Synth::endVoice(Voice &v)
+void Synth::choke(int32_t noteId, int16_t port, int16_t channel, int16_t key)
 {
-    if (v.channel != kInternalChannel && endedCount_ < (int)ended_.size())
-        ended_[(size_t)endedCount_++] = {v.noteId, v.port, v.channel, v.key};
+    for (auto &v : voices_)
+        if (match(v, noteId, port, channel, key))
+            endVoice(v, 0);
+}
+
+void Synth::endVoice(Voice &v, uint32_t time)
+{
+    if (v.channel != kInternalChannel && listener_)
+        listener_->voiceEnded({v.noteId, v.port, v.channel, v.key, time});
     v.active = false;
     v.gate = false;
 }
@@ -154,7 +176,7 @@ void Synth::render(float *left, float *right, uint32_t frames)
         double hz =
             std::clamp(cutoffHz(cutoff_) * std::pow(2.0, cutoffOffset_), 20.0, 0.45 * sampleRate_);
         double g = std::tan(kPi * hz / sampleRate_);
-        double k = 1.4142 - 1.3642 * resonance_;
+        double k = kDampingOpen - (kDampingOpen - kDampingFull) * resonance_;
         double a1 = 1.0 / (1.0 + g * (g + k));
         double a2 = g * a1;
         double a3 = g * a2;
@@ -186,34 +208,18 @@ void Synth::render(float *left, float *right, uint32_t frames)
                 l[i] += (float)(v2 * v.env * v.velocity * kVoiceGain);
             }
             if (!v.gate && v.env < kSilent)
-                endVoice(v);
+                endVoice(v, done + n - 1);
         }
 
         double gainTarget = dbToGain(target_[3]);
         for (uint32_t i = 0; i < n; ++i) {
             gain_ += (gainTarget - gain_) * smooth_;
-            l[i] *= (float)gain_;
+            // soft clip, so eight resonant voices at full volume stay below 0 dBFS
+            l[i] = (float)std::tanh(l[i] * gain_);
             r[i] = l[i];
         }
         done += n;
     }
-}
-
-int Synth::takeEnded(EndedVoice *out, int max)
-{
-    int n = std::min(max, endedCount_);
-    std::copy(ended_.begin(), ended_.begin() + n, out);
-    std::copy(ended_.begin() + n, ended_.begin() + endedCount_, ended_.begin());
-    endedCount_ -= n;
-    return n;
-}
-
-int Synth::activeVoices() const
-{
-    int n = 0;
-    for (auto &v : voices_)
-        n += v.active;
-    return n;
 }
 
 std::array<uint64_t, 2> Synth::heldKeys() const

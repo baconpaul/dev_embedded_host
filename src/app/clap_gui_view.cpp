@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "clap_gui_view.h"
 
 #include <cstdio>
@@ -12,6 +26,7 @@ ClapGuiView::ClapGuiView(Platform &platform, PluginInstance &instance,
 
 ClapGuiView::~ClapGuiView()
 {
+    *alive_ = false;
     close();
 }
 
@@ -160,7 +175,7 @@ bool ClapGuiView::requestHide()
 {
     if (!created_)
         return false;
-    if (window_ && !floating_)
+    if (window_)
         window_->hide();
     return gui()->hide(plugin());
 }
@@ -173,8 +188,12 @@ void ClapGuiView::resizeHintsChanged()
 
 void ClapGuiView::closed(bool wasDestroyed)
 {
-    // only floating guis close themselves; treat it as the user closing the view
-    onCloseRequested();
+    // the plugin is still inside this callback, so its gui is destroyed on a later turn
+    auto alive = alive_;
+    platform_.loop().post([this, alive] {
+        if (*alive && created_)
+            onCloseRequested();
+    });
 }
 
 } // namespace deh

@@ -24,10 +24,15 @@ append here rather than rewrite.
   |---|---|
   | `lib/clap` | submodule, free-audio/clap tracking `next`, see D14 |
   | `lib/catch2` | submodule, tests only |
-  | `src/core` | platform neutral: plugin loading, host, queues, device model, validation |
-  | `src/canvas` | tiny XRGB8888 software canvas + bitmap font, see D4 |
-  | `src/platform/mac`, `src/platform/x11` | windows, main loop, blits |
-  | `src/app` | `main`, argument parsing |
+  | `lib/stb` | stb_truetype, vendored, public domain |
+  | `lib/fonts/inter` | Inter SemiBold, vendored, SIL OFL 1.1, embedded at build time |
+  | `src/core` | platform neutral: plugin loading, the instance and its host, the session, queues, MIDI, presets, the poll loop, null audio |
+  | `src/core/embedded` | the device model and the host side of the embedded extension |
+  | `src/canvas` | tiny XRGB8888 software canvas + bitmap font, and `Painter` with Inter, see D4 |
+  | `src/platform/mac`, `src/platform/x11` | windows, main loop, blits; CoreAudio and CoreMIDI on mac |
+  | `src/platform/linux` | the JACK backend and its port picking |
+  | `src/platform/key_maps.cpp` | both platforms' key tables, plain numbers so tests check each anywhere |
+  | `src/app` | `main`, options, the `--print` report, validation, the four views and the code that runs them |
   | `example/` | the example plugin, see D9 |
   | `tests/` | Catch2 tests, see `plan.md` |
 
@@ -59,7 +64,8 @@ CLAP 1.2.x, so 1.2.10 is enough.
 - **Linux: raw Xlib, no toolkit.** clap.gui's Linux api is `CLAP_WINDOW_API_X11` and
   wants an X11 window id to reparent into, so X11 is unavoidable; GTK would add a big
   dependency and its own loop only to hand us an X window we can make directly. Xlib
-  plus optional XShm (libXext) for blits is all we link. The main loop is our own
+  plus optional XShm (libXext) for blits is all we link: XShm is used when CMake finds
+  libXext and the server offers MIT-SHM, else `XPutImage`. The main loop is our own
   `poll()` over the X connection fd, the fds plugins register through
   `clap.posix-fd-support`, and the next `clap.timer-support` deadline. JUCE and most
   other Linux CLAP guis need both of those host extensions to run at all, so they are
@@ -69,8 +75,8 @@ CLAP 1.2.x, so 1.2.10 is enough.
 
 ## D4. Host-drawn views share one software canvas
 
-The embedded handheld and the remote controls page are drawn by the host, not the
-plugin. Both draw into an XRGB8888 buffer with a small software canvas (`src/canvas`:
+The embedded handheld, the remote controls page and the preset browser are drawn by the
+host, not the plugin. All three draw into an XRGB8888 buffer with a small software canvas (`src/canvas`:
 fill, rect, line, circle, blit, scale, an embedded public domain 8x8 bitmap font).
 Each platform only blits the buffer and turns mouse and key events into canvas
 coordinates. That keeps the per-platform code to a window, a blit and an event pump,
@@ -88,7 +94,8 @@ are vendored in `lib/`. The device's screen is the exception, on purpose: its co
 including the host menu and TEXT lines, are drawn in the screen's own pixels with the
 bitmap font, then scaled up as sharp blocks. The case is drawn once per scale and
 reused, so a 60 Hz screen costs a copy and the moving parts. The remote controls view
-still draws at 1x with the bitmap font.
+and the preset browser draw through `Painter` with Inter in the same way, at the backing
+scale, and repaint only the slots or regions that changed.
 
 ## D5. Audio and MIDI: native backends
 
@@ -99,26 +106,34 @@ Written directly against each platform's api, behind two small interfaces
 - Linux: JACK for both audio and MIDI (user's choice over ALSA). One client,
   `dev_embedded_host`, with two output ports auto-connected to the first physical
   playback ports and one MIDI input port connected to every physical MIDI source (or
-  the one `--midi-in` names). Linked against libjack; on a PipeWire desktop it runs
-  through PipeWire's JACK layer (`pw-jack dev_embedded_host ...`, or PipeWire's libjack
-  on the loader path), so no jackd is needed.
+  the one `--midi-in` names). On a PipeWire desktop it runs through PipeWire's JACK
+  layer (`pw-jack dev_embedded_host ...`, or PipeWire's libjack on the loader path), so
+  no jackd is needed. JACK is optional: CMake looks for it through pkg-config and links
+  libjack when it finds it; without it CMake warns and the Linux host has only
+  `--audio null` and no MIDI.
 
-This keeps third-party code to clap and Catch2, and Linux to libjack. RtAudio and
-RtMidi were the first choice; adding them was declined, so Windows will need WASAPI and
-WinMM backends of its own (D13).
+This keeps third-party code to clap, Catch2, stb_truetype and the Inter font (D4), and
+Linux to libX11, with libjack and libXext optional. RtAudio and RtMidi were the first
+choice; adding them was declined, so Windows will need WASAPI and WinMM backends of its
+own (D13).
 
 - The backend owns the sample rate and buffer size: JACK's server sets them, so the
   plugin is activated with what the backend reports and `--sample-rate` /
-  `--block-size` are requests a backend may ignore (CoreAudio honours them). A JACK
-  buffer size change deactivates and reactivates the plugin on the main thread.
+  `--block-size` are requests a backend may ignore (CoreAudio honours them, converting
+  to the device's rate). A JACK buffer size or sample rate change deactivates and
+  reactivates the plugin on the main thread.
 - Output: default device, stereo, 48 kHz, 256 frames unless overridden or set by JACK.
+  CoreAudio follows a change of the default output device; with no output device left,
+  or JACK shut down, the host says why and quits with exit code 1.
 - Inputs: the plugin's input ports get buffers of zeros; nothing is opened for capture.
 - MIDI: every input port is opened by default (`--midi-in` to pick) and delivered as
   `CLAP_EVENT_MIDI` or converted to `CLAP_EVENT_NOTE_ON/OFF` per the plugin's note
-  port dialect. CoreMIDI messages arrive on their own thread and go through a lock-free
-  SPSC queue to the audio thread; JACK MIDI arrives inside the process callback with
-  frame offsets and goes straight into that block's events, sample accurate. A
-  computer keyboard note mode is not in phase 1.
+  port dialect. CoreMIDI messages arrive on their own thread with their host time
+  stamps and go through a lock-free SPSC queue to the audio thread, which places each
+  at its frame one block late, where it arrived in the block just gone by: a fixed
+  block of latency, rather than every message jumping to frame 0. JACK MIDI arrives
+  inside the process callback with frame offsets and goes straight into that block's
+  events, sample accurate. A computer keyboard note mode is not in phase 1.
 - `--audio null` runs the process loop from a timer thread with no device, for CI and
   for machines whose sound is awkward.
 
@@ -130,30 +145,52 @@ WinMM backends of its own (D13).
   `process()`.
 - **MIDI:** on macOS the CoreMIDI thread, which only pushes into a queue; on Linux none,
   JACK MIDI is read on the audio thread.
-- Main to audio: SPSC queues for param changes, embedded input events, and commands.
-  Audio to main: SPSC queues for param outputs and embedded output events. No locks on
-  the audio thread. `clap.thread-check` answers from a thread id recorded at start.
+- Main to audio: an SPSC queue of param changes (`PluginInstance::paramIn_`), one of
+  embedded input events (`EmbeddedHost::toAudio_`), and a `TripleBuffer` snapshot of
+  the input state and unfocused panels, which the audio thread replays after its RESET
+  (`EmbeddedHost::snapshot_`). CoreMIDI to audio: `midiQueue_`.
+- Audio to main: an SPSC queue of the plugin's param outputs (`paramOut_`) and
+  `fromAudio_`, a byte queue of its embedded output events, which vary in size.
+- The rest are atomic flags: request_callback, restart, flush, process_main_thread and
+  frame requests.
+- The host takes no lock on the audio thread. The one way in is a plugin calling a
+  `clap.gui` request (resize, show, hide, closed) from it: that is posted to the main
+  loop, which on Linux takes a mutex.
+- `clap.thread-check` answers main from the loop's thread id and audio from a
+  thread-local flag set around `process()`.
 
 ## D7. Command line
 
 ```
-dev_embedded_host [options] <path.clap>
+usage: dev_embedded_host [options] <path.clap>
   --plugin-id <id>       which plugin in a multi-plugin bundle (default: first)
   --list                 list the plugins in the bundle and exit
   --print                print descriptor, extensions, ports, params, remote pages,
                          embedded info; then exit
-  --validate             run the embedded hardware conformance checks headless and
-                         exit non-zero on failure (implies --print)
+  --validate             run the embedded hardware checks headless (implies --print)
+  --print-presets        scan the bundle's preset providers, print what they find
   --clapgui              show the plugin's own gui (default when no view is given)
   --embeddedgui          show the emulated handheld
   --remotecontrols       show the remote control pages
-  --all                  all three
-  --audio <native|null> --sample-rate <hz> --block-size <n>
-  --midi-in <name|index|none>
-  --screen <WxH>         handheld display size, default 640x480 (only 640x480 for now)
+  --presets              show the preset browser
+  --all                  all four views
+  --audio <native|null>  audio output, null runs a timer with no device
+  --sample-rate <hz>     requested sample rate (default 48000)
+  --block-size <n>       requested block size (default 256)
+  --midi-in <name|index|none>  midi inputs to open (default: all)
+  --screen <WxH>         handheld display size, only 640x480 for now
+  --housing-color <#rrggbb>  the handheld's case colour
+  --run-for <seconds>    quit after this long
+  -h, --help             this text
 ```
 
-View flags combine; each opens its own window and they share one plugin instance.
+This is `usageText()` in `src/app/options.cpp`. View flags combine; each opens its own
+window and they share one plugin instance. `--list`, `--print`, `--validate` and
+`--print-presets` print and exit, so giving one with a view flag is an error. Several
+of them may be given together and run in the order list, validate, print (skipped when
+validate has printed the report), print-presets. Each opens the bundle and closes it
+again, so entry init never runs twice at once, and the exit code is the first failure.
+`--validate` exits 1 on any FAIL.
 
 ## D8. The emulated device
 
@@ -163,15 +200,18 @@ screen filling most of its height, a dark case and a grey plate round the screen
 
 | panel | face | elements |
 |---|---|---|
-| Main | FRONT | 640x480 GRAPHIC display (role SCREEN, XRGB8888); d-pad; face buttons S/E/W/N labelled B/A/Y/X; two analog sticks (STICK_L, STICK_R, 2 axes) under the d-pad and the face buttons, each with a click (L3, R3) and a ring round it lit by one RGB light (an LED_RING of one pixel); SELECT and START (SE, ST), MENU (M); one RGB status LED |
+| Main | FRONT | 640x480 GRAPHIC display (role SCREEN, XRGB8888); d-pad; face buttons S/E/W/N labelled B/A/Y/X; two analog sticks (STICK_L, STICK_R, 2 axes) under the d-pad and the face buttons, each with a click (L3, R3) and a ring round it lit by one RGB light (an LED_RING of one pixel, roles LED_STICK_L and LED_STICK_R, arc start 0 and sweep 0); SELECT and START (SE, ST), MENU (M); one RGB status LED |
 | Shoulders | TOP | L1, R1 at the front edge, L2, R2 (triggers) behind them |
-| (none) | | one RUMBLE motor on Main, shown by shaking the screen bezel |
+| (none) | | one RUMBLE motor on Main with NO_GEOMETRY, shown by shaking the whole case |
 
 Ids are fixed constants, roles as the header defines, millimetre geometry from a
 plausible 152 x 73 mm case with an 80 x 60 mm screen. The window draws every millimetre at
 the screen's pixel pitch (8 px/mm), so the screen stays 1:1 and the controls keep their
 true size beside it. MENU is HOST_SHARED: it opens a small host overlay, which
-exercises FOCUS 0/1 and RESET. L2 and R2 are 42 and 43; the sticks are 90 (L), 91 (L3), 92 (R), 93 (R3), and their rings 94 and 95,
+exercises FOCUS 0/1 and RESET. Its items are Resume, Suspend device (Wake device while
+suspended) and Quit plugin; the d-pad moves through them, A, B or START picks one, MENU
+closes it, and a click picks one too. While it is open the host takes the Main panel's
+inputs. L2 and R2 are 42 and 43; the sticks are 90 (L), 91 (L3), 92 (R), 93 (R3), and their rings 94 and 95,
 children of the sticks. There is no encoder: 50 to 52 are retired.
 
 Keyboard binding (shown in the window's footer):
@@ -185,6 +225,7 @@ Keyboard binding (shown in the window's footer):
 | Q / W, 1 / 2 | L1 / R1, L2 / R2 |
 | T F G H , V | left stick up / left / down / right, L3 |
 | I J K L , M | right stick up / left / down / right, R3 |
+| F5 | suspend / wake the device (not an element) |
 
 Stick keys push full throw, diagonals onto the gate's circle (0.707 each way). Mouse
 clicks on the drawn controls press them too; a stick follows a left drag to the edge of
@@ -194,48 +235,106 @@ its well and springs back on release, and a right click is its click. `--screen`
 ## D9. Example plugin: "Saw Filter"
 
 `example/`, built as `saw_filter.clap`, MIT, no dependencies beyond clap and our
-canvas. Eight voice polyphonic saw (PolyBLEP) into a 2-pole SVF low pass. Four params:
+canvas. Eight voice polyphonic saw (PolyBLEP) into a 2-pole SVF low pass. Resonance
+stops at a Q of 8, which rings without screaming, and the output goes through a tanh
+soft clip, so eight resonant voices at full volume stay below full scale. Four params:
 cutoff, resonance, release, volume. Extensions: audio-ports, note-ports, params, state,
 gui, remote-controls (one page with the four params), and embedded-hardware. Its own gui
 uses the same canvas library and is blitted into an `NSView` / X11 child window (it
 registers its X fd with the host's posix-fd-support and uses timer-support), which keeps
 the plugin free of any toolkit.
 
-On a host with the extension it claims the screen with pixels/2, draws the four params
-and a scope, d-pad selects and adjusts a param, face buttons play notes, an encoder (if
-the device has one) moves the selected param, the status LED lights on note on, START
-triggers a short rumble. The selected param's value shows on the encoder's LED ring, or
-on the right stick's when there is no encoder: lit up to the value on a ring of many
-pixels, or one light in the param's colour, brighter as the value rises. The left stick's
-ring is a dim rainbow brightest where the stick points, or with one light dim white at
-rest and the hue of the stick's direction when pushed. The left stick's AXIS goes to both threads: in
-process() it bends the pitch +-2 semitones (x) and sweeps the cutoff +-2 octaves (y);
-on the main thread it is drawn. The right stick's goes to the main thread only, where a
-flick up or down selects a param and a flick sideways nudges it a tenth. L3 resets the
-octave, R3 the selected param. The screen shows both sticks in two small pads. In a
-host without it, it is a plain CLAP.
+Params cross between the main and audio threads through `ParamSync`
+(`example/saw_filter/param_sync.h`), not a queue: one atomic value per param each way,
+dirty masks, and gesture begin/end counts. It is wait-free, only each param's latest
+value crosses, and a stalled thread loses no edit or automation and leaves no gesture
+open.
+
+On a host with the extension it claims the screen with pixels/2 and draws the four
+params, a scope, a meter, the held keys and both sticks in two small pads. The face
+buttons play notes (B root, A third, Y fifth, X octave, from middle C); L1 and R1 move
+them down and up an octave, to three each way, and L3 puts the octave back. The d-pad
+selects (up, down) and nudges (left, right) a param, SELECT steps to the next param, and
+R3 resets the selected one to its default. An encoder, if the device has one, moves the
+selected param and its push resets it. The status LED lights while a note is held, and
+START sends a short rumble. MENU is left to the host.
+
+Routing: the face buttons' BUTTON goes to process(), the left stick's AXIS to both
+threads, and every other input it uses to the main thread; L2, R2 and MENU are routed
+0. In process() the left stick bends the pitch +-2
+semitones (x) and sweeps the cutoff +-2 octaves (y); on the main thread it is drawn. The
+right stick's goes to the main thread only, where a flick up or down selects a param
+and a flick sideways nudges it a tenth. Every output (the lights and the rumble) is
+routed to the main thread; START arrives there, so its rumble leaves at once, and only
+while the panel has focus and the device is awake.
+
+The selected param's value shows on the encoder's LED ring, or on the right stick's when
+there is no encoder: lit up to the value on a ring of many pixels, or one light in the
+param's colour, brighter as the value rises. The left stick's ring is a dim rainbow
+brightest where the stick points, or with one light dim white at rest and the hue of the
+stick's direction when pushed.
+
+The screen is cut into regions (header, a row per param, scope, sticks, meter, keys).
+display_render compares the state with the last frame it drew: nothing changed returns
+UNCHANGED; with `buffer_age` 1 and room in `damage_capacity` it redraws only the changed
+regions and lists them as damage rects; otherwise it redraws the whole canvas. In a
+host without the extension it is a plain CLAP.
 
 ## D10. Validation mode
 
 `--validate` loads the plugin in a headless host with the emulated device and no audio
-device, and walks the extension: struct sizes; descriptor feature; opt-in through the
-event registry; no input_routing call before opt-in; input_routing/output_routing for
-every element and event type with legal flag values; display_get_preferred_api/size;
-display_open with pixels/2; display_render into a guarded buffer (checks nothing writes
-outside it); process with RESET then scripted button, encoder and stick events on both
-threads; every output event checked for space id, size, known element, routed thread,
-legal ranges; suspend/resume; destroy. It prints a pass/warn/fail line per check and
-exits non-zero on any fail. Plugins without the extension get a short report and pass.
+device, prints the `--print` report, activates it at 48 kHz and runs process() on one
+thread of its own, as an audio callback would. Then it walks the extension
+(`src/app/validate.cpp`), one PASS, WARN or FAIL line per check:
+
+- a plugin with neither the plugin side nor the opt in: a button pressed and released
+  must reach neither thread; it passes with that short report (a WARN if it lists the
+  feature anyway)
+- descriptor feature: a WARN for the plugin side without the `embedded-hardware`
+  feature
+- plugin side: every function of `clap_plugin_embedded_hardware` set; a null one fails
+- opt in: the plugin asked the event registry for the space, in init() or later; a
+  plugin side with no opt in fails
+- host gating: no event and no routing call before the opt in and init() returning
+- routing: input_routing and output_routing for every element and event type, with
+  only the two route bits; a WARN when every input is routed 0
+- for each display offered: the preferred api (a FAIL for true with no api, a WARN for
+  one the host does not offer), and display_open with pixels/2 (a WARN if declined)
+- display render: a display_render after display_set_visible(true) which returns
+  RENDERED and writes nothing outside its guarded buffer or damage array
+- RESET at the first process(), and on the main thread when anything is routed there
+- scripted inputs: every button but MENU pressed and released, every encoder turned
+  (the handheld has none), every stick moved and centred, then the host menu opened
+  and closed over a held button; routed inputs must arrive
+- process: no CLAP_PROCESS_ERROR
+- process_main_thread: a WARN if the plugin asks for it on every idle pass
+- suspend/resume: no render, no lit output or rumble and no visible display while
+  asleep; a RESET on each thread and a render after resume
+- from the whole run: outputs before delivery (WARN), output events legal, PIXELS
+  `header.size`, element ids known, outputs only from routed threads, set_pixels only
+  where routed to the main thread, nothing refused by the output queue, frame requests
+  only for open displays (WARN), render results, damage rects inside the canvas,
+  get_element_detail and get_input_state given room, every `[main-thread]` host call
+  on the main thread, no re-entrant call
+- destroy: every display closed and every output taken back, without a problem
+
+It ends with a count line and exits 1 on any FAIL. Struct layout is checked by the
+unit tests, not here.
 
 ## D11. Tests
 
 Catch2 v3 (submodule). Unit tests for the canvas, queues, MIDI conversion, CLI parsing,
 the device model (ids unique, roles valid, struct layout), and the embedded host's
 routing and RESET rules. Integration tests run the host binary against the example plugin
-(`--print`, `--validate`, and an offline render that checks a held note makes sound and a
-lower cutoff makes it darker). GUI views render headlessly through the canvas and are
-checked by pixel probes. Real windows are covered by a short manual checklist in
-`plan.md`. ctest runs everything on both platforms.
+(`--print`, `--validate`, and a short `--run-for` run of each view). The offline render
+checks, that a held note makes sound and a lower cutoff makes it darker, are unit tests
+on the plugin's own code (`tests/saw_filter_test.cpp`), not a run of the binary. GUI
+views render headlessly through the canvas and are checked by pixel probes. Real windows
+are covered by a short manual checklist in `plan.md`. ctest runs everything on both
+platforms, but the runs which open a window skip without a display (the host exits 77
+when it cannot open one, on either platform), the JACK
+port tests build only on Linux, and the runs against an installed plugin
+(`DEH_TEST_PLUGIN`) skip when it is not there.
 
 ## D12. Retired
 
@@ -290,4 +389,56 @@ What changed in the host:
 Not used yet: removable devices and `hardware_changed` (the handheld never changes),
 FACE_DETACHED panels, analog triggers. Real controllers plugged into the computer, shown
 as `DEVICE_REMOVABLE` devices next to the handheld, are the natural next step.
+
+## D15. Review fixes
+
+A full code review, the changes made from it, and two things the build already had which
+no entry recorded. The entries above were brought in line where they describe the build
+as it is; the choices are here.
+
+- **Presets** (already built, recorded now). `--presets` opens a fourth view, a preset
+  browser over the plugin's `clap.preset-discovery` factory, so `--all` opens four. It
+  scans on a thread of its own, caches the result per plugin id and version (under
+  `~/Library/Caches` or the XDG cache dir), loads through `clap.preset-load`'s
+  `from_location`, and follows presets the plugin loads itself. `--print-presets` scans
+  and prints without the cache. Both test a plugin's presets without a DAW.
+- **Displays only when shown** (already built, recorded now). The plugin's displays are
+  made visible and rendered only while the handheld is open, so the other views don't
+  pay for a screen nobody sees.
+- **Print modes stand alone.** A print mode given with a view is an error rather than
+  quietly winning, and several print modes run in a fixed order (D7).
+- **CoreMIDI timing.** Messages keep their CoreMIDI time stamps and land one block late
+  at their own frame (D5), rather than all at frame 0 of whichever block takes them.
+- **ParamSync in Saw Filter.** Params cross threads as latest values in atomics (D9)
+  rather than through a queue, which could fill and drop an edit.
+- **XShm.** The X11 views blit through XShm when libXext is found, as D3 always said.
+- **Licence header.** Every source file starts with the same 14-line MIT header naming
+  the project and its repository, so a file copied out keeps its terms.
+- **Hidden symbols.** The example plugin and the canvas it links build with hidden
+  visibility (and `--exclude-libs,ALL` on Linux), so `saw_filter.clap` exports only
+  `clap_entry` and its canvas can't clash with a host's.
+- **Positional keys on X11.** Keys map from evdev keycodes, as the mac table maps
+  virtual key codes, so the handheld's keys sit in the same place on any layout; a
+  server without evdev keycodes falls back to keysyms.
+- **Quitting on macOS.** The host handles `kAEQuitApplication` itself, holds the event
+  while the plugin shuts down in order, then answers it, so logout and restart wait for
+  it rather than being cancelled by a refused terminate.
+- **EmbeddedHost in four files.** `embedded_host.cpp` (lifecycle, routing, input and
+  RESET), `embedded_displays.cpp`, `embedded_outputs.cpp` and
+  `embedded_host_functions.cpp` (the `clap_host_embedded_hardware` table), one class
+  cut by job so each part reads on its own.
+- **Hostile plugins.** A null function in `clap_plugin` refuses the plugin, an
+  extension with a null function is treated as absent, and so is the embedded plugin
+  side (validate fails it); the plugin and preset factories are checked the same way.
+  Audio ports and their channels are capped at 64, and more fails activation, so a
+  plugin can't make the host allocate whatever it reports; note ports stop at 64.
+- **One audio thread in validate.** process() runs on one persistent thread for the
+  whole validation, not a new one per block, so thread-check and a plugin's
+  thread-local state see one audio thread, as in a real host.
+- **Preset cache format 2.** The cache ends with an `end` line and numbers must be plain
+  digits that fit, so a file cut short at a line boundary is refused and rescanned rather
+  than read as a smaller index; version 1 caches are rescanned once.
+- **Sanitizer builds.** `DEH_SANITIZE` builds every target, the plugin included, with
+  address, undefined or thread sanitizers, so a ThreadSanitizer run covers the audio
+  thread handoffs without hand-written flags.
 

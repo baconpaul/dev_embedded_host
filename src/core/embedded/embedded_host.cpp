@@ -1,7 +1,20 @@
-#include "embedded_host.h"
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
+#include "embedded_host_internal.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -20,22 +33,15 @@ static_assert(sizeof(InputEvent) <= sizeof(ClapEventStorage),
 
 namespace
 {
-constexpr uint8_t kProcess = CLAP_EMBEDDED_HARDWARE_ROUTE_PROCESS;
-constexpr uint8_t kMain = CLAP_EMBEDDED_HARDWARE_ROUTE_MAIN_THREAD;
-constexpr uint32_t kRouteBits = kProcess | kMain;
-constexpr uint32_t kGuardWords = 256;
-constexpr uint32_t kStridePadWords = 16;
-constexpr uint32_t kGuardPattern = 0xa5c3e1f7;
-constexpr uint64_t kMaxRumbleMs = 5000;
-constexpr uint32_t kTextCell = 16;
-constexpr uint32_t kDamageCapacity = 16;
-constexpr double kRefreshHz = 60.0;
 constexpr uint32_t kTickMs = 17;
 constexpr uint32_t kMaxProblems = 64;
 constexpr uint32_t kMaxLogged = 20;
+// in the clock word: frozen, with the time it froze at below, or about to freeze
+constexpr uint64_t kFrozen = 1ull << 63;
+constexpr uint64_t kFreezing = 1ull << 62;
+constexpr uint64_t kClockBits = kFreezing - 1;
 // host default for an output the plugin leaves alone
 constexpr clap_color_t kHostStatus{60, 255, 255, 255};
-constexpr clap_color_t kOff{0, 0, 0, 0};
 
 #if defined(__APPLE__)
 mach_timebase_info_data_t timebase()
@@ -111,11 +117,6 @@ void setTimestamp(InputEvent &ev, uint64_t ns)
     }
 }
 
-const char *threadName(Thread t)
-{
-    return t == Thread::Process ? "process" : "process_main_thread";
-}
-
 bool touchCapable(const clap_embedded_hardware_element_info_t &e)
 {
     return e.kind == CLAP_EMBEDDED_HARDWARE_KIND_TOUCH_STRIP ||
@@ -123,42 +124,11 @@ bool touchCapable(const clap_embedded_hardware_element_info_t &e)
 }
 } // namespace
 
-struct EmbeddedHost::Display
-{
-    clap_id id{CLAP_INVALID_ID};
-    size_t index{0};
-    uint32_t nativeWidth{0}, nativeHeight{0};
-    std::atomic<bool> claimed{false};
-    std::atomic<bool> requested{false};
-    bool offered{false};
-    bool visible{false};
-    bool renderAfterVisible{false};
-    std::string preferredApi;
-    uint32_t width{0}, height{0}, strideWords{0};
-    // guard, rows of strideWords, guard
-    std::vector<uint32_t> target;
-    std::vector<uint32_t> presented;
-    uint64_t frames{0};
-    uint32_t age{0};
-};
-
-struct EmbeddedHost::PluginCall
-{
-    EmbeddedHost &h;
-    explicit PluginCall(EmbeddedHost &host) : h(host)
-    {
-        if (h.callDepth_++ > 0)
-            h.problem(h.diag_.reentrantCalls, "host called the plugin from inside another call");
-    }
-    ~PluginCall() { --h.callDepth_; }
-    PluginCall(const PluginCall &) = delete;
-    PluginCall &operator=(const PluginCall &) = delete;
-};
-
 EmbeddedHost::EmbeddedHost(MainLoop &loop, Device device)
     : loop_(loop), device_(std::move(device)), inputs_(device_),
       mainIn_(std::make_unique<InputEventList>())
 {
+    // init the timebase off the audio thread
     rawNs();
     for (size_t i = 0; i < device_.elements.size(); ++i) {
         auto *dd = device_.display(i);
@@ -192,14 +162,20 @@ void EmbeddedHost::resetState()
     ext_ = nullptr;
     queried_ = initReturned_ = delivering_ = false;
     startPending_ = routingPending_ = quitPending_ = false;
-    suspended_ = menuOpen_ = false;
+    suspended_ = resuming_ = menuOpen_ = false;
+    // a plugin destroyed while asleep leaves the clock frozen
+    uint64_t word = clock_.load(std::memory_order_relaxed);
+    if (word & kFrozen)
+        clock_.store(rawClock() - (word & kClockBits), std::memory_order_seq_cst);
     size_t n = device_.elements.size();
     inRoute_.assign(n, InRoute{});
     outRoute_.assign(n, OutRoute{});
+    owned_.assign(n, 0);
     focused_.assign(device_.panels.size(), 1);
     taken_.assign(device_.panels.size(), 0);
     audioEnabled_ = false;
     audioResetPending_ = false;
+    overflowed_ = false;
     AudioItem stale;
     while (toAudio_.pop(stale)) {
     }
@@ -236,37 +212,38 @@ void EmbeddedHost::resetState()
     diag_ = {};
     logged_ = 0;
     offMain_ = 0;
+    for (auto &o : offMainBy_) {
+        o.name = nullptr;
+        o.count = 0;
+        o.reported = 0;
+    }
     badFrameRequests_ = 0;
     earlyRequests_ = 0;
     audioRefused_ = 0;
     audioResets_ = 0;
     audioEvents_ = 0;
     mainResets_ = mainEvents_ = 0;
-    reportedOffMain_ = reportedBadFrames_ = reportedRefused_ = 0;
+    reportedBadFrames_ = reportedRefused_ = 0;
     outputsDirty_ = true;
+    checkCapacity();
     publishSnapshot();
 }
 
-const void *EmbeddedHost::extension(const char *id) const
+void EmbeddedHost::checkCapacity()
 {
-    static const clap_host_event_registry_t registry = {&EmbeddedHost::hostQuerySpace};
-    static const clap_host_embedded_hardware_t hardware = {
-        &EmbeddedHost::hostCountDevices,        &EmbeddedHost::hostGetDevice,
-        &EmbeddedHost::hostCountPanels,         &EmbeddedHost::hostGetPanel,
-        &EmbeddedHost::hostCountElements,       &EmbeddedHost::hostGetElement,
-        &EmbeddedHost::hostGetElementDetail,    &EmbeddedHost::hostGetInputState,
-        &EmbeddedHost::hostRoutingChanged,      &EmbeddedHost::hostRequestProcessMainThread,
-        &EmbeddedHost::hostGetTimeNs,           &EmbeddedHost::hostSetPixels,
-        &EmbeddedHost::hostDisplayRequestFrame, &EmbeddedHost::hostRequestQuit,
-        &EmbeddedHost::hostGetProperty,         &EmbeddedHost::hostDisplayIsApiSupported,
-    };
-    if (!id)
-        return nullptr;
-    if (!std::strcmp(id, CLAP_EXT_EVENT_REGISTRY))
-        return &registry;
-    if (!std::strcmp(id, CLAP_EXT_EMBEDDED_HARDWARE))
-        return &hardware;
-    return nullptr;
+    size_t states = 0;
+    for (auto &e : device_.elements)
+        for (auto t : inputEventTypes(e))
+            states += t != CLAP_EMBEDDED_HARDWARE_EVENT_DELTA &&
+                      t != CLAP_EMBEDDED_HARDWARE_EVENT_TOUCH_POINT;
+    if (states > kMaxReplay)
+        problem(diag_.hostLimits,
+                "the device has %zu input states, more than the %zu a RESET on process() replays",
+                states, kMaxReplay);
+    if (device_.panels.size() > kMaxPanels)
+        problem(diag_.hostLimits,
+                "the device has %zu panels, more than the %zu whose focus process() is told",
+                device_.panels.size(), kMaxPanels);
 }
 
 bool EmbeddedHost::checkMain(const char *what)
@@ -274,6 +251,15 @@ bool EmbeddedHost::checkMain(const char *what)
     if (loop_.isMainThread())
         return true;
     offMain_.fetch_add(1, std::memory_order_relaxed);
+    for (auto &o : offMainBy_) {
+        const char *name = o.name.load(std::memory_order_acquire);
+        if (!name && o.name.compare_exchange_strong(name, what, std::memory_order_acq_rel))
+            name = what;
+        if (name == what || !std::strcmp(name, what)) {
+            o.count.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
     return false;
 }
 
@@ -294,14 +280,6 @@ void EmbeddedHost::problem(uint32_t &counter, const char *fmt, ...)
     }
 }
 
-template <typename Fn> void EmbeddedHost::notify(Fn &&fn)
-{
-    auto copy = listeners_;
-    for (auto *l : copy)
-        if (std::find(listeners_.begin(), listeners_.end(), l) != listeners_.end())
-            fn(l);
-}
-
 void EmbeddedHost::addListener(Listener *l)
 {
     if (l && std::find(listeners_.begin(), listeners_.end(), l) == listeners_.end())
@@ -315,9 +293,22 @@ void EmbeddedHost::removeListener(Listener *l)
 
 uint64_t EmbeddedHost::nowNs() const
 {
-    auto &c = clock_[(size_t)clockSlot_.load(std::memory_order_acquire)];
-    uint64_t raw = c.frozenAt ? c.frozenAt : rawNs();
-    return raw - c.suspended;
+    // a live read while freezing could pass the frozen time; main is only between two stores
+    for (;;) {
+        uint64_t c = clock_.load(std::memory_order_seq_cst);
+        if (c & kFrozen)
+            return c & kClockBits;
+        if (c & kFreezing)
+            continue;
+        uint64_t raw = rawClock();
+        if (clock_.load(std::memory_order_seq_cst) == c)
+            return raw - c;
+    }
+}
+
+uint64_t EmbeddedHost::rawClock() const
+{
+    return testClock_ ? testClock_() : rawNs();
 }
 
 void EmbeddedHost::schedulePump()
@@ -332,8 +323,6 @@ void EmbeddedHost::schedulePump()
     });
 }
 
-// lifecycle
-
 void EmbeddedHost::beforeCreate()
 {
     resetState();
@@ -345,6 +334,26 @@ void EmbeddedHost::afterInit(const clap_plugin_t *plugin)
     initReturned_ = true;
     ext_ = static_cast<const clap_plugin_embedded_hardware_t *>(
         plugin->get_extension(plugin, CLAP_EXT_EMBEDDED_HARDWARE));
+    if (ext_) {
+        const char *missing = !ext_->input_routing               ? "input_routing"
+                              : !ext_->output_routing            ? "output_routing"
+                              : !ext_->process_main_thread       ? "process_main_thread"
+                              : !ext_->hardware_changed          ? "hardware_changed"
+                              : !ext_->display_get_preferred_api ? "display_get_preferred_api"
+                              : !ext_->display_open              ? "display_open"
+                              : !ext_->display_set_visible       ? "display_set_visible"
+                              : !ext_->display_render            ? "display_render"
+                              : !ext_->display_close             ? "display_close"
+                              : !ext_->suspend                   ? "suspend"
+                              : !ext_->resume                    ? "resume"
+                                                                 : nullptr;
+        if (missing) {
+            problem(diag_.incompleteExtension,
+                    "clap_plugin_embedded_hardware.%s is null; the plugin side is ignored",
+                    missing);
+            ext_ = nullptr;
+        }
+    }
     if (queried_)
         startDelivery();
 }
@@ -377,44 +386,46 @@ void EmbeddedHost::suspendBegin()
         ext_->suspend(plugin_);
     }
     suspended_ = true;
+    // nothing reaches the main thread while asleep; the RESET after resume replays the state
+    pendingMain_.clear();
 }
 
 void EmbeddedHost::suspendEnd()
 {
+    if (!checkMain("suspendEnd") || !suspended_)
+        return;
     setDisplaysVisible(false);
     stopRumble();
-    int cur = clockSlot_.load();
-    auto next = clock_[(size_t)cur];
-    next.frozenAt = rawNs();
-    clock_[(size_t)(1 - cur)] = next;
-    clockSlot_.store(1 - cur, std::memory_order_release);
-    outputsDirty_ = true;
+    uint64_t word = clock_.load(std::memory_order_relaxed);
+    if (!(word & kFrozen)) {
+        // announced first, so no reader can see a time past the one it freezes at
+        clock_.store(kFreezing | word, std::memory_order_seq_cst);
+        clock_.store(kFrozen | (rawClock() - word), std::memory_order_seq_cst);
+    }
     notify([](Listener *l) { l->outputsChanged(); });
-    outputsDirty_ = false;
 }
 
 void EmbeddedHost::resumeBegin()
 {
     if (!checkMain("resume") || !suspended_)
         return;
-    int cur = clockSlot_.load();
-    auto next = clock_[(size_t)cur];
-    if (next.frozenAt) {
-        next.suspended += rawNs() - next.frozenAt;
-        next.frozenAt = 0;
-    }
-    clock_[(size_t)(1 - cur)] = next;
-    clockSlot_.store(1 - cur, std::memory_order_release);
+    uint64_t word = clock_.load(std::memory_order_relaxed);
+    if (word & kFrozen)
+        clock_.store(rawClock() - (word & kClockBits), std::memory_order_seq_cst);
     if (delivering_ && ext_) {
         PluginCall c(*this);
         ext_->resume(plugin_);
     }
     suspended_ = false;
+    resuming_ = true;
     outputsDirty_ = true;
 }
 
 void EmbeddedHost::resumeEnd()
 {
+    if (!checkMain("resumeEnd") || !resuming_)
+        return;
+    resuming_ = false;
     if (delivering_) {
         // the audio thread gets its reset when processing restarts
         if (ext_)
@@ -475,23 +486,21 @@ void EmbeddedHost::askRouting()
         }
     }
 
-    bool lostProcess = false, lostMain = false;
+    // a thread which gains a route resets too, so a button held now is pressed before released
+    bool changedProcess = false, changedMain = false;
     for (size_t i = 0; i < n; ++i) {
         for (size_t t = 0; t < in[i].size(); ++t) {
-            uint8_t gone = first ? 0 : (uint8_t)(inRoute_[i][t] & ~in[i][t]);
-            lostProcess |= (gone & kProcess) != 0;
-            lostMain |= (gone & kMain) != 0;
+            uint8_t changed = first ? 0 : (uint8_t)(inRoute_[i][t] ^ in[i][t]);
+            changedProcess |= (changed & kProcess) != 0;
+            changedMain |= (changed & kMain) != 0;
         }
         bool was = !first && ownsIndex(i);
-        bool now = out[i][0] || out[i][1] || out[i][2];
-        if (now && !was) {
-            // the plugin's from now, dark until it sends
-            std::fill(pixels_[i].begin(), pixels_[i].end(), kOff);
-            rumble_[i] = {};
-            std::fill(text_[i].begin(), text_[i].end(), std::string());
-        } else if (was && !now) {
-            outputsTakenBack(i);
-        }
+        // without the plugin side an output is handed over by its first event, not here
+        bool now = ext_ ? out[i][0] || out[i][1] || out[i][2] : was;
+        // taken: dark until the plugin sends; given back: the host's own again
+        if (now != was)
+            clearOutputs(i);
+        owned_[i] = now ? 1 : 0;
     }
     inRoute_ = std::move(in);
     outRoute_ = std::move(out);
@@ -516,250 +525,12 @@ void EmbeddedHost::askRouting()
         });
         return;
     }
-    if (lostProcess)
+    if (changedProcess)
         queueReset(Thread::Process, CLAP_INVALID_ID, true);
-    if (lostMain && ext_)
+    if (changedMain && ext_)
         queueReset(Thread::Main, CLAP_INVALID_ID, true);
     publishSnapshot();
 }
-
-void EmbeddedHost::outputsTakenBack(size_t index)
-{
-    std::fill(pixels_[index].begin(), pixels_[index].end(), kOff);
-    rumble_[index] = {};
-    std::fill(text_[index].begin(), text_[index].end(), std::string());
-    outputsDirty_ = true;
-}
-
-void EmbeddedHost::stopRumble()
-{
-    for (auto &r : rumble_) {
-        if (r.intensity > 0)
-            outputsDirty_ = true;
-        r = {};
-    }
-}
-
-bool EmbeddedHost::ownsIndex(size_t index) const
-{
-    if (!delivering_ || index >= outRoute_.size())
-        return false;
-    auto &r = outRoute_[index];
-    return r[0] || r[1] || r[2];
-}
-
-// displays
-
-void EmbeddedHost::offerDisplays()
-{
-    if (!ext_)
-        return;
-    for (auto &dp : displays_) {
-        auto &d = *dp;
-        d.offered = true;
-        const char *api = nullptr;
-        bool hasApi;
-        {
-            PluginCall c(*this);
-            hasApi = ext_->display_get_preferred_api(plugin_, d.id, &api);
-        }
-        if (hasApi && !api)
-            problem(diag_.badPreferredApi,
-                    "display_get_preferred_api(%u) returned true with a null api", d.id);
-        else if (hasApi)
-            d.preferredApi = api;
-
-        // the plugin draws at the display's own size
-        uint32_t w = d.nativeWidth, h = d.nativeHeight;
-        clap_embedded_hardware_display_config_t config{};
-        config.api = CLAP_EMBEDDED_HARDWARE_DISPLAY_API_PIXELS;
-        config.surface.ptr = nullptr;
-        config.width = w;
-        config.height = h;
-        config.refresh_rate_hz = kRefreshHz;
-        bool open;
-        {
-            PluginCall c(*this);
-            open = ext_->display_open(plugin_, d.id, &config);
-        }
-        if (!open)
-            continue;
-        d.width = w;
-        d.height = h;
-        d.strideWords = w + kStridePadWords;
-        d.target.assign(2 * kGuardWords + (size_t)d.strideWords * h, kGuardPattern);
-        for (uint32_t y = 0; y < h; ++y)
-            std::fill_n(d.target.begin() + kGuardWords + (size_t)y * d.strideWords, w, 0u);
-        d.presented.assign((size_t)w * h, 0u);
-        d.frames = 0;
-        d.age = 0;
-        d.claimed = true;
-        d.visible = false;
-    }
-    if (!suspended_ && shown_)
-        setDisplaysVisible(true);
-}
-
-void EmbeddedHost::setShown(bool shown)
-{
-    if (!checkMain("setShown") || shown == shown_)
-        return;
-    shown_ = shown;
-    if (delivering_ && !suspended_)
-        setDisplaysVisible(shown);
-}
-
-void EmbeddedHost::setDisplaysVisible(bool visible)
-{
-    for (auto &dp : displays_) {
-        auto &d = *dp;
-        if (!d.claimed || d.visible == visible || !ext_)
-            continue;
-        d.visible = visible;
-        {
-            PluginCall c(*this);
-            ext_->display_set_visible(plugin_, d.id, visible);
-        }
-        d.renderAfterVisible = visible;
-        d.requested = false;
-    }
-}
-
-void EmbeddedHost::closeDisplays()
-{
-    for (auto &dp : displays_) {
-        auto &d = *dp;
-        if (!d.claimed || !ext_)
-            continue;
-        {
-            PluginCall c(*this);
-            ext_->display_close(plugin_, d.id);
-        }
-        d.claimed = false;
-        d.visible = false;
-    }
-}
-
-void EmbeddedHost::render(Display &d)
-{
-    clap_embedded_hardware_rect_t damage[kDamageCapacity + 1]{};
-    clap_embedded_hardware_pixels_surface_t surface{};
-    surface.data = d.target.data() + kGuardWords;
-    surface.stride_bytes = d.strideWords * 4;
-    surface.color_format = CLAP_EMBEDDED_HARDWARE_DISPLAY_COLOR_FORMAT_XRGB8888;
-    surface.buffer_age = d.age;
-    surface.damage_capacity = kDamageCapacity;
-    surface.damage = damage;
-    surface.damage_count = 0;
-    clap_embedded_hardware_frame_t frame{};
-    frame.api = CLAP_EMBEDDED_HARDWARE_DISPLAY_API_PIXELS;
-    frame.surface.pixels = &surface;
-    frame.present_time_ns = nowNs() + (uint64_t)(1e9 / kRefreshHz);
-    frame.width = d.width;
-    frame.height = d.height;
-    uint32_t result;
-    {
-        PluginCall c(*this);
-        result = ext_->display_render(plugin_, d.id, &frame);
-    }
-    ++diag_.renders;
-
-    uint32_t bad = 0;
-    auto check = [&](size_t from, size_t count) {
-        for (size_t k = from; k < from + count; ++k)
-            if (d.target[k] != kGuardPattern) {
-                ++bad;
-                d.target[k] = kGuardPattern;
-            }
-    };
-    check(0, kGuardWords);
-    for (uint32_t y = 0; y < d.height; ++y)
-        check(kGuardWords + (size_t)y * d.strideWords + d.width, kStridePadWords);
-    check(kGuardWords + (size_t)d.strideWords * d.height, kGuardWords);
-    if (bad)
-        problem(diag_.guardViolations,
-                "display_render(%u) wrote %u words outside its %ux%u surface (stride %u bytes)",
-                d.id, bad, d.width, d.height, d.strideWords * 4);
-
-    if (damage[kDamageCapacity].width || damage[kDamageCapacity].height)
-        problem(diag_.guardViolations, "display_render(%u) wrote past damage_capacity %u", d.id,
-                kDamageCapacity);
-
-    if (result == CLAP_EMBEDDED_HARDWARE_RENDER_UNCHANGED) {
-        ++diag_.rendersUnchanged;
-        return;
-    }
-    if (result != CLAP_EMBEDDED_HARDWARE_RENDER_RENDERED) {
-        if (result != CLAP_EMBEDDED_HARDWARE_RENDER_FAILED)
-            problem(diag_.badRenderResult, "display_render(%u) returned %u, not a render result",
-                    d.id, result);
-        ++diag_.rendersKept;
-        d.age = 0;
-        return;
-    }
-
-    // only the damage reaches the screen, as it would over a slow bus
-    std::vector<clap_embedded_hardware_rect_t> rects;
-    if (surface.damage_count > kDamageCapacity) {
-        problem(diag_.badDamage, "display_render(%u) listed %u damage rects, capacity %u", d.id,
-                surface.damage_count, kDamageCapacity);
-    } else {
-        for (uint32_t i = 0; i < surface.damage_count; ++i) {
-            auto r = damage[i];
-            if ((uint64_t)r.x + r.width > d.width || (uint64_t)r.y + r.height > d.height) {
-                problem(diag_.badDamage,
-                        "display_render(%u) damage %u,%u %ux%u is outside its %ux%u surface", d.id,
-                        r.x, r.y, r.width, r.height, d.width, d.height);
-                rects.clear();
-                break;
-            }
-            rects.push_back(r);
-        }
-    }
-    if (rects.empty())
-        rects.push_back({0, 0, d.width, d.height});
-    for (auto &r : rects)
-        for (uint32_t y = r.y; y < r.y + r.height; ++y)
-            std::copy_n(d.target.begin() + kGuardWords + (size_t)y * d.strideWords + r.x, r.width,
-                        d.presented.begin() + (size_t)y * d.width + r.x);
-    if (surface.damage_count)
-        ++diag_.rendersDamaged;
-    ++d.frames;
-    d.age = 1;
-    auto id = d.id;
-    notify([id](Listener *l) { l->displayPresented(id); });
-}
-
-void EmbeddedHost::tick()
-{
-    if (!delivering_)
-        return;
-    if (!suspended_ && ext_) {
-        for (auto &dp : displays_) {
-            auto &d = *dp;
-            if (!d.claimed || !d.visible)
-                continue;
-            bool want = d.renderAfterVisible;
-            d.renderAfterVisible = false;
-            if (d.requested.exchange(false, std::memory_order_acq_rel))
-                want = true;
-            if (want)
-                render(d);
-        }
-    }
-    auto now = nowNs();
-    for (auto &r : rumble_)
-        if (r.intensity > 0 && now >= r.until) {
-            r = {};
-            outputsDirty_ = true;
-        }
-    if (outputsDirty_) {
-        outputsDirty_ = false;
-        notify([](Listener *l) { l->outputsChanged(); });
-    }
-}
-
-// input delivery
 
 InputEvent EmbeddedHost::stamp(uint16_t type, uint32_t size, bool live) const
 {
@@ -782,8 +553,9 @@ void EmbeddedHost::toAudio(const InputEvent &ev)
     AudioItem item;
     item.seq = ++seq_;
     item.ev = ev;
+    // the reset waits for the snapshot holding this event's state, see publishSnapshot
     if (!toAudio_.push(item))
-        audioResetPending_.store(true, std::memory_order_release);
+        overflowed_ = true;
     snapshotDirty_ = true;
 }
 
@@ -805,10 +577,8 @@ void EmbeddedHost::queueReset(Thread t, clap_id panel, bool withReplay)
     r.reset.panel_id = panel;
     r.reset.timestamp_ns = nowNs();
     emit(r);
-    if (t == Thread::Main)
-        ++mainResets_;
     if (withReplay)
-        replay(t, panel, emit);
+        replay(t, panel, r.reset.timestamp_ns, emit);
     for (size_t p = 0; p < device_.panels.size(); ++p) {
         auto id = device_.panels[p].id;
         if ((panel == CLAP_INVALID_ID || panel == id) && !focused_[p])
@@ -829,11 +599,10 @@ void EmbeddedHost::queueFocus(Thread t, clap_id panel, bool focused)
         pendingMain_.push_back(f);
 }
 
-void EmbeddedHost::replay(Thread t, clap_id panel,
+void EmbeddedHost::replay(Thread t, clap_id panel, uint64_t now,
                           const std::function<void(const InputEvent &)> &emit) const
 {
     uint8_t bit = t == Thread::Process ? kProcess : kMain;
-    uint64_t now = nowNs();
     for (size_t i = 0; i < device_.elements.size(); ++i) {
         auto &e = device_.elements[i];
         if (!isInputKind(e.kind) || (panel != CLAP_INVALID_ID && e.panel_id != panel))
@@ -933,8 +702,9 @@ void EmbeddedHost::publishSnapshot()
     auto &s = snapshot_.back();
     s.seq = seq_;
     s.count = 0;
+    // the audio thread stamps these with its RESET's time
     if (delivering_)
-        replay(Thread::Process, CLAP_INVALID_ID, [&s](const InputEvent &ev) {
+        replay(Thread::Process, CLAP_INVALID_ID, 0, [&s](const InputEvent &ev) {
             if (s.count < kMaxReplay)
                 s.events[s.count++] = ev;
         });
@@ -944,6 +714,10 @@ void EmbeddedHost::publishSnapshot()
             s.unfocused[s.unfocusedCount++] = device_.panels[p].id;
     snapshot_.publish();
     snapshotDirty_ = false;
+    if (overflowed_) {
+        overflowed_ = false;
+        audioResetPending_.store(true, std::memory_order_release);
+    }
 }
 
 void EmbeddedHost::deliver(int index, const InputEvent &ev)
@@ -976,6 +750,11 @@ void EmbeddedHost::audioBlockStart(InputEventList &in, bool firstAfterStart)
     uint64_t cutoff = 0;
     if (reset) {
         const auto &snap = snapshot_.read();
+        if (in.size() + 1 + snap.count + snap.unfocusedCount > InputEventList::kCapacity) {
+            // no room for the whole reset this block; the queue waits behind it
+            audioResetPending_.store(true, std::memory_order_release);
+            return;
+        }
         cutoff = snap.seq;
         uint64_t now = nowNs();
         auto r = stamp(CLAP_EMBEDDED_HARDWARE_EVENT_RESET,
@@ -998,31 +777,29 @@ void EmbeddedHost::audioBlockStart(InputEventList &in, bool firstAfterStart)
         }
         audioResets_.fetch_add(1, std::memory_order_relaxed);
     }
+    // what does not fit stays queued for the next block, so no release or RESET is lost
     AudioItem item;
-    while (toAudio_.pop(item)) {
+    while (in.size() < InputEventList::kCapacity && toAudio_.pop(item)) {
         if (item.seq <= cutoff)
             continue;
+        if (!in.push(&item.ev.header)) {
+            audioResetPending_.store(true, std::memory_order_release);
+            break;
+        }
         if (item.ev.header.type == CLAP_EMBEDDED_HARDWARE_EVENT_RESET)
             audioResets_.fetch_add(1, std::memory_order_relaxed);
         else
             audioEvents_.fetch_add(1, std::memory_order_relaxed);
-        in.push(&item.ev.header);
     }
-}
-
-bool EmbeddedHost::audioOutput(const clap_event_header_t *ev)
-{
-    if (!ev || ev->space_id != kSpaceId)
-        return true;
-    if (ev->size < sizeof(clap_event_header_t) || !fromAudio_.push(ev, ev->size)) {
-        audioRefused_.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    return true;
 }
 
 void EmbeddedHost::deliverMain()
 {
+    // a request made while asleep is answered after resume
+    if (suspended_) {
+        pendingMain_.clear();
+        return;
+    }
     bool requested = mainRequested_.exchange(false, std::memory_order_acq_rel);
     if (!ext_ || !delivering_) {
         if (requested && plugin_)
@@ -1039,7 +816,9 @@ void EmbeddedHost::deliverMain()
     do {
         mainIn_->clear();
         while (at < events.size() && mainIn_->size() < InputEventList::kCapacity) {
-            if (events[at].header.type != CLAP_EMBEDDED_HARDWARE_EVENT_RESET)
+            if (events[at].header.type == CLAP_EMBEDDED_HARDWARE_EVENT_RESET)
+                ++mainResets_;
+            else
                 ++mainEvents_;
             mainIn_->push(&events[at++].header);
         }
@@ -1082,16 +861,22 @@ void EmbeddedHost::idle()
     // counted on threads which cannot log, reported here
     syncCounters();
     uint32_t unused = 0;
-    if (diag_.offMainThread > reportedOffMain_)
-        problem(unused, "%u [main-thread] host calls came from another thread",
-                diag_.offMainThread - reportedOffMain_);
+    for (auto &o : offMainBy_) {
+        const char *name = o.name.load(std::memory_order_acquire);
+        if (!name)
+            continue;
+        uint32_t count = o.count.load(std::memory_order_relaxed);
+        if (count > o.reported)
+            problem(unused, "%s called from another thread %u times; it is [main-thread]", name,
+                    count - o.reported);
+        o.reported = count;
+    }
     if (diag_.badFrameRequests > reportedBadFrames_)
         problem(unused, "%u display_request_frame calls for a display the plugin has not opened",
                 diag_.badFrameRequests - reportedBadFrames_);
     if (diag_.refusedOutputs > reportedRefused_)
         problem(unused, "%u output events from process() refused: too large or the queue was full",
                 diag_.refusedOutputs - reportedRefused_);
-    reportedOffMain_ = diag_.offMainThread;
     reportedBadFrames_ = diag_.badFrameRequests;
     reportedRefused_ = diag_.refusedOutputs;
     while (fromAudio_.pop(popped_))
@@ -1112,191 +897,18 @@ void EmbeddedHost::idle()
     }
 }
 
-// outputs
-
-bool EmbeddedHost::validateOutput(const clap_event_header_t *ev, Thread from)
+void EmbeddedHost::inputChanged(size_t index, uint16_t type, double velocity)
 {
-    const char *thread = threadName(from);
-    if (ev->space_id != kSpaceId) {
-        if (from == Thread::Main)
-            problem(diag_.invalidOutputs,
-                    "%s: an event in space %u type %u; only this extension's outputs belong "
-                    "there",
-                    thread, ev->space_id, ev->type);
-        return true;
-    }
-    uint16_t type = ev->type;
-    if (!delivering_) {
-        problem(diag_.outputsBeforeDelivery, "%s: %s before output_routing was asked; ignored",
-                thread, eventTypeName(type));
-        return true;
-    }
-    size_t need = 0;
-    switch (type) {
-    case CLAP_EMBEDDED_HARDWARE_EVENT_PIXELS:
-        need = sizeof(clap_embedded_hardware_event_pixels_t);
-        break;
-    case CLAP_EMBEDDED_HARDWARE_EVENT_RUMBLE:
-        need = sizeof(clap_embedded_hardware_event_rumble_t);
-        break;
-    case CLAP_EMBEDDED_HARDWARE_EVENT_TEXT:
-        need = sizeof(clap_embedded_hardware_event_text_t);
-        break;
-    default:
-        problem(diag_.invalidOutputs, "%s: type %u (%s) is not an output event", thread, type,
-                eventTypeName(type));
-        return true;
-    }
-    if (ev->size < need) {
-        problem(diag_.invalidOutputs, "%s: %s with header.size %u, smaller than its struct (%zu)",
-                thread, eventTypeName(type), ev->size, need);
-        return true;
-    }
-    // element_id follows the header in all three
-    clap_id id;
-    std::memcpy(&id, reinterpret_cast<const uint8_t *>(ev) + sizeof(clap_event_header_t),
-                sizeof(id));
-    int index = device_.elementIndex(id);
-    if (index < 0) {
-        problem(diag_.unknownElements, "%s: %s for unknown element %u", thread, eventTypeName(type),
-                id);
-        return true;
-    }
-    auto i = (size_t)index;
-    auto &e = device_.elements[i];
-    bool kindOk = (type == CLAP_EMBEDDED_HARDWARE_EVENT_PIXELS && hasPixels(e.kind)) ||
-                  (type == CLAP_EMBEDDED_HARDWARE_EVENT_RUMBLE &&
-                   e.kind == CLAP_EMBEDDED_HARDWARE_KIND_RUMBLE) ||
-                  (type == CLAP_EMBEDDED_HARDWARE_EVENT_TEXT &&
-                   e.kind == CLAP_EMBEDDED_HARDWARE_KIND_DISPLAY);
-    if (!kindOk) {
-        problem(diag_.invalidOutputs, "%s: %s for element %u, a %s", thread, eventTypeName(type),
-                id, kindName(e.kind));
-        return true;
-    }
-
-    const clap_embedded_hardware_event_pixels_t *px = nullptr;
-    const clap_embedded_hardware_event_rumble_t *rumble = nullptr;
-    const clap_embedded_hardware_event_text_t *text = nullptr;
-    switch (type) {
-    case CLAP_EMBEDDED_HARDWARE_EVENT_PIXELS: {
-        px = reinterpret_cast<const clap_embedded_hardware_event_pixels_t *>(ev);
-        if (px->mode != CLAP_EMBEDDED_HARDWARE_PIXELS_EACH &&
-            px->mode != CLAP_EMBEDDED_HARDWARE_PIXELS_FILL) {
-            problem(diag_.invalidOutputs, "%s: PIXELS for %u with unknown mode %u", thread, id,
-                    px->mode);
-            return true;
-        }
-        bool fill = px->mode == CLAP_EMBEDDED_HARDWARE_PIXELS_FILL;
-        uint64_t expected = sizeof(clap_embedded_hardware_event_pixels_t) +
-                            (fill ? 1 : (uint64_t)px->count) * sizeof(clap_color_t);
-        if (ev->size != expected) {
-            problem(diag_.pixelsSizeMismatch,
-                    "%s: PIXELS for %u, %s count %u, has header.size %u; expected %llu", thread, id,
-                    fill ? "FILL" : "EACH", px->count, ev->size, (unsigned long long)expected);
-            return true;
-        }
-        break;
-    }
-    case CLAP_EMBEDDED_HARDWARE_EVENT_RUMBLE:
-        rumble = reinterpret_cast<const clap_embedded_hardware_event_rumble_t *>(ev);
-        if (ev->size != need) {
-            problem(diag_.invalidOutputs, "%s: RUMBLE with header.size %u, expected %zu", thread,
-                    ev->size, need);
-            return true;
-        }
-        if (!(rumble->intensity >= 0.0 && rumble->intensity <= 1.0)) {
-            problem(diag_.invalidOutputs, "%s: RUMBLE for %u with intensity %g, outside 0..1",
-                    thread, id, rumble->intensity);
-            return true;
-        }
-        break;
-    case CLAP_EMBEDDED_HARDWARE_EVENT_TEXT:
-        text = reinterpret_cast<const clap_embedded_hardware_event_text_t *>(ev);
-        if (ev->size != need) {
-            problem(diag_.invalidOutputs, "%s: TEXT with header.size %u, expected %zu", thread,
-                    ev->size, need);
-            return true;
-        }
-        if (!std::memchr(text->text, 0, sizeof(text->text))) {
-            problem(diag_.invalidOutputs, "%s: TEXT for %u is not zero terminated", thread, id);
-            return true;
-        }
-        break;
-    default:
-        break;
-    }
-
-    uint8_t bit = from == Thread::Process ? kProcess : kMain;
-    uint8_t route = outRoute_[i][(size_t)(type - CLAP_EMBEDDED_HARDWARE_EVENT_PIXELS)];
-    if (!(route & bit)) {
-        problem(diag_.unroutedOutputs,
-                "%s: %s for %u (%s), which output_routing gave 0x%x, not this thread; ignored",
-                thread, eventTypeName(type), id, kindName(e.kind), route);
-        return true;
-    }
-
-    ++diag_.acceptedOutputs;
-    if (px) {
-        applyPixels(i, px->first, px->count, clap_embedded_hardware_pixels_colors_const(px),
-                    px->mode == CLAP_EMBEDDED_HARDWARE_PIXELS_FILL);
-    } else if (rumble) {
-        int p = device_.panelIndex(e.panel_id);
-        if (suspended_ || (p >= 0 && !focused_[(size_t)p])) {
-            ++diag_.ignoredOutputs;
-        } else if (rumble->intensity <= 0 || rumble->duration_ms == 0) {
-            rumble_[i] = {};
-        } else {
-            uint64_t ms = std::min<uint64_t>(rumble->duration_ms, kMaxRumbleMs);
-            rumble_[i] = {rumble->intensity, nowNs() + ms * 1000000ull};
-        }
-        outputsDirty_ = true;
-    } else if (text) {
-        bool claimed = false;
-        for (auto &d : displays_)
-            if (d->id == id && d->claimed)
-                claimed = true;
-        auto &lines = text_[i];
-        if (claimed) {
-            ++diag_.ignoredOutputs;
-        } else if (text->line == UINT32_MAX) {
-            std::fill(lines.begin(), lines.end(), std::string());
-        } else if (text->line >= lines.size()) {
-            ++diag_.ignoredOutputs;
-        } else {
-            auto *dd = device_.display(i);
-            bool graphic = dd && dd->display_kind == CLAP_EMBEDDED_HARDWARE_DISPLAY_GRAPHIC;
-            size_t columns = !dd ? 0 : graphic ? dd->width / kTextCell : dd->width;
-            std::string s(text->text, strnlen(text->text, sizeof(text->text)));
-            // cut at the width in characters, never inside one
-            size_t chars = 0, at = 0;
-            while (at < s.size() && chars < columns) {
-                ++at;
-                while (at < s.size() && ((unsigned char)s[at] & 0xc0) == 0x80)
-                    ++at;
-                ++chars;
-            }
-            s.resize(at);
-            lines[text->line] = s;
-        }
-        outputsDirty_ = true;
-    }
-    return true;
+    InputEvent ev;
+    if (!stateEvent(index, type, nowNs(), ev))
+        return;
+    ev.header.flags = CLAP_EVENT_IS_LIVE;
+    if (type == CLAP_EMBEDDED_HARDWARE_EVENT_BUTTON)
+        ev.button.velocity = velocity;
+    deliver((int)index, ev);
+    snapshotDirty_ = true;
+    finishInput();
 }
-
-void EmbeddedHost::applyPixels(size_t index, uint32_t first, uint64_t count,
-                               const clap_color_t *colors, bool fill)
-{
-    auto &px = pixels_[index];
-    uint64_t end = (uint64_t)first + count;
-    if (first >= px.size())
-        ++diag_.ignoredOutputs;
-    for (uint64_t k = first; k < std::min<uint64_t>(end, px.size()); ++k)
-        px[(size_t)k] = fill ? colors[0] : colors[k - first];
-    outputsDirty_ = true;
-}
-
-// the ui's inputs
 
 bool EmbeddedHost::press(clap_id element, bool down, double velocity)
 {
@@ -1308,16 +920,9 @@ bool EmbeddedHost::press(clap_id element, bool down, double velocity)
     if ((s.pressed != 0) == down)
         return true;
     s.pressed = down ? 1 : 0;
-    auto ev = stamp(CLAP_EMBEDDED_HARDWARE_EVENT_BUTTON,
-                    sizeof(clap_embedded_hardware_event_button_t), true);
-    ev.button.element_id = element;
-    ev.button.pressed = s.pressed;
-    ev.button.timestamp_ns = nowNs();
     bool hasVelocity = e.flags & CLAP_EMBEDDED_HARDWARE_FLAG_VELOCITY;
-    ev.button.velocity = down && hasVelocity ? std::clamp(velocity, 0.0, 1.0) : 1.0;
-    deliver(i, ev);
-    snapshotDirty_ = true;
-    finishInput();
+    inputChanged((size_t)i, CLAP_EMBEDDED_HARDWARE_EVENT_BUTTON,
+                 down && hasVelocity ? std::clamp(velocity, 0.0, 1.0) : 1.0);
     return true;
 }
 
@@ -1358,13 +963,7 @@ bool EmbeddedHost::setValue(clap_id element, double value)
     if (s.value == value)
         return true;
     s.value = value;
-    auto ev = stamp(CLAP_EMBEDDED_HARDWARE_EVENT_VALUE,
-                    sizeof(clap_embedded_hardware_event_value_t), true);
-    ev.value.element_id = element;
-    ev.value.value = value;
-    ev.value.timestamp_ns = nowNs();
-    deliver(i, ev);
-    snapshotDirty_ = true;
+    inputChanged((size_t)i, CLAP_EMBEDDED_HARDWARE_EVENT_VALUE);
     if (e.flags & CLAP_EMBEDDED_HARDWARE_FLAG_ANALOG) {
         // press at half travel, release a little below, so a shaky finger does not chatter
         if (!s.pressed && value >= 0.5)
@@ -1372,32 +971,6 @@ bool EmbeddedHost::setValue(clap_id element, double value)
         else if (s.pressed && value < 0.4)
             press(element, false);
     }
-    finishInput();
-    return true;
-}
-
-bool EmbeddedHost::setPosition(clap_id element, uint32_t position)
-{
-    int i = device_.elementIndex(element);
-    if (i < 0)
-        return false;
-    auto &e = device_.elements[(size_t)i];
-    auto &sw = device_.details[(size_t)i].sw;
-    if (e.kind != CLAP_EMBEDDED_HARDWARE_KIND_SWITCH ||
-        (sw.header.size && position >= sw.position_count))
-        return false;
-    auto &s = inputs_.at((size_t)i);
-    if (s.position == position)
-        return true;
-    s.position = position;
-    auto ev = stamp(CLAP_EMBEDDED_HARDWARE_EVENT_SWITCH,
-                    sizeof(clap_embedded_hardware_event_switch_t), true);
-    ev.switch_.element_id = element;
-    ev.switch_.selected_index = position;
-    ev.switch_.timestamp_ns = nowNs();
-    deliver(i, ev);
-    snapshotDirty_ = true;
-    finishInput();
     return true;
 }
 
@@ -1411,43 +984,15 @@ bool EmbeddedHost::setAxes(clap_id element, double x, double y, double z)
     if (!stick && e.kind != CLAP_EMBEDDED_HARDWARE_KIND_MOTION)
         return false;
     auto &s = inputs_.at((size_t)i);
-    uint32_t axisCount = device_.axisCount((size_t)i);
-    double v[3] = {x, y, axisCount > 2 ? z : 0.0};
+    double v[3] = {x, y, device_.axisCount((size_t)i) > 2 ? z : 0.0};
     if (stick)
         for (auto &a : v)
             a = std::clamp(a, -1.0, 1.0);
     if (std::equal(v, v + 3, s.axes))
         return true;
     std::copy_n(v, 3, s.axes);
-    auto ev = stamp(stick ? CLAP_EMBEDDED_HARDWARE_EVENT_AXIS : CLAP_EMBEDDED_HARDWARE_EVENT_MOTION,
-                    sizeof(clap_embedded_hardware_event_axis_t), true);
-    ev.axis.element_id = element;
-    ev.axis.axis_count = axisCount;
-    std::copy_n(v, 3, ev.axis.values);
-    ev.axis.timestamp_ns = nowNs();
-    deliver(i, ev);
-    snapshotDirty_ = true;
-    finishInput();
-    return true;
-}
-
-bool EmbeddedHost::setTouched(clap_id element, bool touched)
-{
-    int i = device_.elementIndex(element);
-    if (i < 0 || !touchCapable(device_.elements[(size_t)i]))
-        return false;
-    auto &s = inputs_.at((size_t)i);
-    if ((s.touched != 0) == touched)
-        return true;
-    s.touched = touched ? 1 : 0;
-    auto ev = stamp(CLAP_EMBEDDED_HARDWARE_EVENT_TOUCH,
-                    sizeof(clap_embedded_hardware_event_touch_t), true);
-    ev.touch.element_id = element;
-    ev.touch.touched = s.touched;
-    ev.touch.timestamp_ns = nowNs();
-    deliver(i, ev);
-    snapshotDirty_ = true;
-    finishInput();
+    inputChanged((size_t)i,
+                 stick ? CLAP_EMBEDDED_HARDWARE_EVENT_AXIS : CLAP_EMBEDDED_HARDWARE_EVENT_MOTION);
     return true;
 }
 
@@ -1491,8 +1036,6 @@ void EmbeddedHost::menuOpen(bool open)
     notify([panel, open](Listener *l) { l->focusChanged(panel, !open); });
     schedulePump();
 }
-
-// reads
 
 const InputState *EmbeddedHost::inputState(clap_id element) const
 {
@@ -1560,41 +1103,10 @@ double EmbeddedHost::rumbleIntensity(clap_id element) const
 std::vector<std::string> EmbeddedHost::textLines(clap_id display) const
 {
     int i = device_.elementIndex(display);
-    if (i < 0 || !ownsIndex((size_t)i))
+    auto *d = displayFor(display);
+    if (i < 0 || !ownsIndex((size_t)i) || (d && d->claimed))
         return {};
-    for (auto &d : displays_)
-        if (d->id == display && d->claimed)
-            return {};
     return text_[(size_t)i];
-}
-
-bool EmbeddedHost::display(clap_id id, DisplayView &out) const
-{
-    for (auto &dp : displays_) {
-        auto &d = *dp;
-        if (d.id != id)
-            continue;
-        out = {};
-        out.id = d.id;
-        out.claimed = d.claimed;
-        out.visible = d.visible;
-        out.width = d.width;
-        out.height = d.height;
-        out.pixels = d.claimed && d.frames ? d.presented.data() : nullptr;
-        out.frames = d.frames;
-        out.offered = d.offered;
-        out.preferredApi = d.preferredApi;
-        return true;
-    }
-    return false;
-}
-
-std::vector<clap_id> EmbeddedHost::displayIds() const
-{
-    std::vector<clap_id> r;
-    for (auto &d : displays_)
-        r.push_back(d->id);
-    return r;
 }
 
 uint32_t EmbeddedHost::resetsSent(Thread t) const
@@ -1605,246 +1117,6 @@ uint32_t EmbeddedHost::resetsSent(Thread t) const
 uint32_t EmbeddedHost::eventsSent(Thread t) const
 {
     return t == Thread::Process ? audioEvents_.load() : mainEvents_;
-}
-
-// the host functions
-
-bool EmbeddedHost::hostQuerySpace(const clap_host_t *h, const char *name, uint16_t *space)
-{
-    auto *self = from(h);
-    if (!space)
-        return false;
-    if (!name || std::strcmp(name, CLAP_EXT_EMBEDDED_HARDWARE) != 0) {
-        *space = UINT16_MAX;
-        return false;
-    }
-    if (!self->checkMain("event_registry.query")) {
-        *space = UINT16_MAX;
-        return false;
-    }
-    *space = kSpaceId;
-    if (!self->queried_) {
-        self->queried_ = true;
-        // asked after init: start soon, outside the plugin's call
-        if (self->initReturned_ && !self->delivering_) {
-            self->startPending_ = true;
-            self->schedulePump();
-        }
-    }
-    return true;
-}
-
-uint32_t EmbeddedHost::hostCountDevices(const clap_host_t *h)
-{
-    auto *self = from(h);
-    if (!self->checkMain("count_devices"))
-        return 0;
-    return 1;
-}
-
-bool EmbeddedHost::hostGetDevice(const clap_host_t *h, uint32_t index,
-                                 clap_embedded_hardware_device_info_t *i)
-{
-    auto *self = from(h);
-    if (!self->checkMain("get_device") || !i || index != 0)
-        return false;
-    *i = self->device_.info;
-    return true;
-}
-
-uint32_t EmbeddedHost::hostCountPanels(const clap_host_t *h, clap_id device)
-{
-    auto *self = from(h);
-    if (!self->checkMain("count_panels") || device != self->device_.info.id)
-        return 0;
-    return (uint32_t)self->device_.panels.size();
-}
-
-bool EmbeddedHost::hostGetPanel(const clap_host_t *h, clap_id device, uint32_t index,
-                                clap_embedded_hardware_panel_info_t *p)
-{
-    auto *self = from(h);
-    if (!self->checkMain("get_panel") || !p || device != self->device_.info.id ||
-        index >= self->device_.panels.size())
-        return false;
-    *p = self->device_.panels[index];
-    return true;
-}
-
-uint32_t EmbeddedHost::hostCountElements(const clap_host_t *h, clap_id panel)
-{
-    auto *self = from(h);
-    if (!self->checkMain("count_elements"))
-        return 0;
-    return (uint32_t)self->device_.panelElements(panel).size();
-}
-
-bool EmbeddedHost::hostGetElement(const clap_host_t *h, clap_id panel, uint32_t index,
-                                  clap_embedded_hardware_element_info_t *e)
-{
-    auto *self = from(h);
-    if (!self->checkMain("get_element") || !e)
-        return false;
-    auto on = self->device_.panelElements(panel);
-    if (index >= on.size())
-        return false;
-    *e = self->device_.elements[on[index]];
-    return true;
-}
-
-bool EmbeddedHost::hostGetElementDetail(const clap_host_t *h, clap_id element, uint32_t type,
-                                        clap_embedded_hardware_detail_header_t *detail,
-                                        uint32_t capacity)
-{
-    auto *self = from(h);
-    if (!self->checkMain("get_element_detail") || !detail)
-        return false;
-    int i = self->device_.elementIndex(element);
-    if (i < 0)
-        return false;
-    auto *d = self->device_.details[(size_t)i].get(type);
-    if (!d)
-        return false;
-    if (capacity < d->size) {
-        self->problem(self->diag_.badQueries,
-                      "get_element_detail(%u, %s) with capacity %u, the struct is %u bytes",
-                      element, detailTypeName(type), capacity, d->size);
-        return false;
-    }
-    std::memcpy(detail, d, d->size);
-    std::memset(reinterpret_cast<uint8_t *>(detail) + d->size, 0, capacity - d->size);
-    return true;
-}
-
-bool EmbeddedHost::hostGetInputState(const clap_host_t *h, clap_id element, uint16_t type,
-                                     clap_event_header_t *state, uint32_t capacity)
-{
-    auto *self = from(h);
-    if (!self->checkMain("get_input_state") || !state)
-        return false;
-    int i = self->device_.elementIndex(element);
-    InputEvent ev;
-    if (i < 0 || !self->stateEvent((size_t)i, type, self->nowNs(), ev))
-        return false;
-    if (capacity < ev.header.size) {
-        self->problem(self->diag_.badQueries,
-                      "get_input_state(%u, %s) with capacity %u, the event is %u bytes", element,
-                      eventTypeName(type), capacity, ev.header.size);
-        return false;
-    }
-    std::memcpy(state, &ev, ev.header.size);
-    std::memset(reinterpret_cast<uint8_t *>(state) + ev.header.size, 0, capacity - ev.header.size);
-    return true;
-}
-
-void EmbeddedHost::hostRoutingChanged(const clap_host_t *h)
-{
-    auto *self = from(h);
-    if (!self->checkMain("routing_changed") || !self->delivering_)
-        return;
-    self->routingPending_ = true;
-    self->schedulePump();
-}
-
-void EmbeddedHost::hostRequestProcessMainThread(const clap_host_t *h)
-{
-    auto *self = from(h);
-    self->mainRequested_.store(true, std::memory_order_release);
-}
-
-uint64_t EmbeddedHost::hostGetTimeNs(const clap_host_t *h)
-{
-    return from(h)->nowNs();
-}
-
-bool EmbeddedHost::hostSetPixels(const clap_host_t *h, clap_id id, uint32_t first, uint32_t count,
-                                 const clap_color_t *colors)
-{
-    auto *self = from(h);
-    if (!self->checkMain("set_pixels"))
-        return false;
-    if (!self->delivering_) {
-        self->problem(self->diag_.setPixelsBeforeDelivery,
-                      "set_pixels(%u) before output_routing was asked", id);
-        return false;
-    }
-    int i = self->device_.elementIndex(id);
-    if (i < 0 || !hasPixels(self->device_.elements[(size_t)i].kind)) {
-        self->problem(self->diag_.setPixelsRejected, "set_pixels(%u): not an element with pixels",
-                      id);
-        return false;
-    }
-    if (!(self->outRoute_[(size_t)i][0] & kMain)) {
-        self->problem(self->diag_.setPixelsRejected,
-                      "set_pixels(%u), which output_routing did not route ROUTE_MAIN_THREAD", id);
-        return false;
-    }
-    if (count && !colors) {
-        self->problem(self->diag_.setPixelsRejected, "set_pixels(%u) with no colours", id);
-        return false;
-    }
-    ++self->diag_.acceptedOutputs;
-    self->applyPixels((size_t)i, first, count, colors, false);
-    self->schedulePump();
-    return true;
-}
-
-void EmbeddedHost::hostDisplayRequestFrame(const clap_host_t *h, clap_id id)
-{
-    auto *self = from(h);
-    for (auto &d : self->displays_) {
-        if (d->id != id)
-            continue;
-        if (d->claimed.load(std::memory_order_relaxed))
-            d->requested.store(true, std::memory_order_release);
-        else
-            self->badFrameRequests_.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    self->badFrameRequests_.fetch_add(1, std::memory_order_relaxed);
-}
-
-void EmbeddedHost::hostRequestQuit(const clap_host_t *h, const char *reason)
-{
-    auto *self = from(h);
-    if (!self->checkMain("request_quit"))
-        return;
-    self->quitReason_ = reason ? reason : "";
-    self->quitPending_ = true;
-    self->schedulePump();
-}
-
-int32_t EmbeddedHost::hostGetProperty(const clap_host_t *h, clap_id id, const char *key,
-                                      char *value, uint32_t capacity)
-{
-    auto *self = from(h);
-    auto none = [&]() -> int32_t {
-        if (value && capacity)
-            value[0] = 0;
-        return -1;
-    };
-    if (!self->checkMain("get_property") || !key)
-        return none();
-    // the device, or one of its panels, which have no colour of their own
-    if (id != self->device_.info.id && !self->device_.panel(id))
-        return none();
-    if (std::strcmp(key, CLAP_EMBEDDED_HARDWARE_PROPERTY_HOUSING_COLOR) != 0)
-        return none();
-    auto &v = self->device_.housingColor;
-    if (value && capacity)
-        std::snprintf(value, capacity, "%s", v.c_str());
-    return (int32_t)v.size();
-}
-
-bool EmbeddedHost::hostDisplayIsApiSupported(const clap_host_t *h, clap_id id, const char *api)
-{
-    auto *self = from(h);
-    if (!self->checkMain("display_is_api_supported") || !api)
-        return false;
-    int i = self->device_.elementIndex(id);
-    auto *dd = i < 0 ? nullptr : self->device_.display((size_t)i);
-    return dd && dd->display_kind == CLAP_EMBEDDED_HARDWARE_DISPLAY_GRAPHIC &&
-           !std::strcmp(api, CLAP_EMBEDDED_HARDWARE_DISPLAY_API_PIXELS);
 }
 
 } // namespace deh::embedded

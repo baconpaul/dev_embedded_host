@@ -1,4 +1,21 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "preset_browser_view.h"
+
+#include "palette.h"
+#include "text.h"
 
 #include "canvas/painter.h"
 
@@ -6,23 +23,18 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
-#include <sstream>
 
 namespace deh
 {
 
 namespace
 {
-constexpr Color kBackground = rgb(14, 16, 20);
-constexpr Color kPanel = rgb(26, 29, 36);
-constexpr Color kPanelTop = rgb(31, 34, 42);
+using namespace palette;
+
 constexpr Color kRowSelected = rgb(46, 54, 74);
 constexpr Color kTrack = rgb(36, 39, 48);
 constexpr Color kThumb = rgb(78, 84, 100);
-constexpr Color kButton = rgb(34, 38, 48);
 constexpr Color kButtonOn = rgb(56, 63, 82);
-constexpr Color kText = rgb(226, 228, 236);
-constexpr Color kDim = rgb(130, 136, 150);
 constexpr Color kFaint = rgb(74, 78, 90);
 constexpr Color kAccent = rgb(72, 126, 236);
 constexpr Color kGood = rgb(112, 208, 104);
@@ -36,60 +48,6 @@ constexpr double kInfoTitleSize = 16;
 constexpr double kLineHeight = 17;
 constexpr double kLabelWidth = 86;
 
-// breaks after spaces and slashes, and inside a word too long for a line
-std::vector<std::string> wrap(const Painter &p, const std::string &text, double width, double size,
-                              size_t maxLines)
-{
-    std::vector<std::string> lines;
-    auto push = [&](std::string l) {
-        while (!l.empty() && l.back() == ' ')
-            l.pop_back();
-        lines.push_back(std::move(l));
-    };
-    std::istringstream paragraphs(text);
-    std::string para;
-    while (std::getline(paragraphs, para)) {
-        std::vector<std::string> pieces;
-        std::string cur;
-        for (char ch : para) {
-            cur += ch;
-            if (ch == ' ' || ch == '/') {
-                pieces.push_back(cur);
-                cur.clear();
-            }
-        }
-        if (!cur.empty())
-            pieces.push_back(cur);
-        std::string line;
-        for (auto &piece : pieces) {
-            if (p.textWidth(line + piece, size) <= width) {
-                line += piece;
-                continue;
-            }
-            if (!line.empty())
-                push(line);
-            std::string w = piece;
-            while (p.textWidth(w, size) > width && w.size() > 1) {
-                size_t cut = w.size();
-                while (cut > 1 && p.textWidth(std::string_view(w).substr(0, cut), size) > width) {
-                    --cut;
-                    while (cut > 1 && ((unsigned char)w[cut] & 0xC0) == 0x80)
-                        --cut;
-                }
-                push(w.substr(0, cut));
-                w = w.substr(cut);
-            }
-            line = w;
-        }
-        push(line);
-    }
-    if (lines.size() > maxLines) {
-        lines.resize(maxLines);
-        lines.back() = p.fitted(lines.back() + "\xE2\x80\xA6", width, size);
-    }
-    return lines;
-}
-
 std::string dateText(uint64_t t)
 {
     if (!t)
@@ -100,14 +58,6 @@ std::string dateText(uint64_t t)
     char buf[32];
     std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm);
     return buf;
-}
-
-std::string joined(const std::vector<std::string> &v, const char *sep = ", ")
-{
-    std::string s;
-    for (auto &x : v)
-        s += (s.empty() ? "" : sep) + x;
-    return s;
 }
 
 void drawButton(Painter &p, const Rect &r, const std::string &label, bool enabled, bool primary)
@@ -223,11 +173,11 @@ void drawInfo(Painter &p, const PresetBrowserModel &m)
         p.text(RectF{r.x, r.y, r.w, limit - r.y}, "select a preset", kFaint, 13);
     } else {
         double y = r.y + 14;
-        for (auto &line : wrap(p, m.title, w, kInfoTitleSize, 2)) {
+        for (auto &line : p.wrap(m.title, w, kInfoTitleSize, 2)) {
             p.text(RectF{x, y, w, 22}, line, kText, kInfoTitleSize, Align::Start);
             y += 22;
         }
-        for (auto &line : wrap(p, m.subtitle, w, kSmallSize, 2)) {
+        for (auto &line : p.wrap(m.subtitle, w, kSmallSize, 2)) {
             p.text(RectF{x, y, w, 16}, line, kDim, kSmallSize, Align::Start);
             y += 16;
         }
@@ -237,7 +187,7 @@ void drawInfo(Painter &p, const PresetBrowserModel &m)
                 break;
             p.text(RectF{x, y, kLabelWidth - 6, kLineHeight}, f.label, kDim, kSmallSize,
                    Align::Start);
-            auto lines = wrap(p, f.value, w - kLabelWidth, kTextSize, 4);
+            auto lines = p.wrap(f.value, w - kLabelWidth, kTextSize, 4);
             for (auto &line : lines) {
                 if (y + kLineHeight > limit)
                     break;
@@ -252,7 +202,7 @@ void drawInfo(Painter &p, const PresetBrowserModel &m)
             p.text(RectF{x, y, w, kLineHeight}, "Description", kDim, kSmallSize, Align::Start);
             y += kLineHeight + 2;
             size_t room = (size_t)std::max(1.0, std::floor((limit - y) / kLineHeight));
-            for (auto &line : wrap(p, m.description, w, kTextSize, room)) {
+            for (auto &line : p.wrap(m.description, w, kTextSize, room)) {
                 p.text(RectF{x, y, w, kLineHeight}, line, kText, kTextSize, Align::Start);
                 y += kLineHeight;
             }
@@ -336,10 +286,10 @@ Rect loadButton()
     return {i.right() - 16 - 112, i.bottom() - 16 - 32, 112, 32};
 }
 
-int rowAt(int y, double scroll, int rows)
+int rowAt(int x, int y, double scroll, int rows)
 {
     auto body = listBody();
-    if (y < body.y || y >= body.bottom())
+    if (!body.contains(x, y))
         return -1;
     int r = (int)std::floor((y - body.y + scroll) / kRowHeight);
     return r >= 0 && r < rows ? r : -1;
@@ -378,8 +328,8 @@ std::string presetAge(uint64_t then, uint64_t now)
 PresetBrowserView::PresetBrowserView(Platform &platform, PluginInstance &instance,
                                      const clap_preset_discovery_factory_t *factory,
                                      std::string cacheDir, std::function<void()> onClosed)
-    : platform_(platform), instance_(instance), factory_(factory), cacheDir_(std::move(cacheDir)),
-      onClosed_(std::move(onClosed))
+    : CanvasView(platform, instance, std::move(onClosed), "Presets"), factory_(factory),
+      cacheDir_(std::move(cacheDir))
 {}
 
 PresetBrowserView::~PresetBrowserView()
@@ -403,18 +353,8 @@ bool PresetBrowserView::open(std::string &err)
         fromCache_ = true;
     }
     rebuild();
-    WindowSpec spec;
-    spec.title = std::string(desc->name) + " \xE2\x80\x94 Presets";
-    spec.width = preset_layout::kWidth;
-    spec.height = preset_layout::kHeight;
-    spec.highResolution = true;
-    // a new window has a blank canvas
-    paintedScale_ = 0;
-    window_ = platform_.createCanvasWindow(spec, this);
-    if (!window_) {
-        err = "could not create the presets window";
+    if (!openWindow(preset_layout::kWidth, preset_layout::kHeight, err))
         return false;
-    }
     instance_.addObserver(this);
     observing_ = true;
     window_->show();
@@ -429,14 +369,13 @@ void PresetBrowserView::close()
         instance_.removeObserver(this);
         observing_ = false;
     }
-    window_.reset();
+    closeWindow();
 }
 
 void PresetBrowserView::hide()
 {
     draggingThumb_ = false;
-    if (window_)
-        window_->hide();
+    CanvasView::hide();
 }
 
 void PresetBrowserView::startScan()
@@ -729,21 +668,15 @@ PresetBrowserModel PresetBrowserView::model() const
 void PresetBrowserView::invalidate(uint32_t regions)
 {
     dirty_ |= regions;
-    if (window_)
-        window_->invalidate();
+    invalidateWindow();
 }
 
 void PresetBrowserView::paint(Canvas &canvas, double scale)
 {
-    bool whole = scale != paintedScale_ || canvas.width() != paintedWidth_ ||
-                 canvas.height() != paintedHeight_;
-    uint32_t regions = whole ? (uint32_t)kPresetAll : dirty_;
+    uint32_t regions = canvasChanged(canvas, scale) ? (uint32_t)kPresetAll : dirty_;
     dirty_ = 0;
     if (regions)
         renderPresetBrowser(canvas, model(), scale, regions);
-    paintedScale_ = scale;
-    paintedWidth_ = canvas.width();
-    paintedHeight_ = canvas.height();
 }
 
 void PresetBrowserView::onMouseDown(int x, int y, MouseButton button, uint32_t, int clicks)
@@ -780,7 +713,7 @@ void PresetBrowserView::onMouseDown(int x, int y, MouseButton button, uint32_t, 
         setScroll(scroll_ + (y < thumb.y ? -page : page));
         return;
     }
-    int r = rowAt(y, scroll_, rows);
+    int r = rowAt(x, y, scroll_, rows);
     if (r < 0)
         return;
     auto row = tree_.rows()[(size_t)r];
@@ -822,13 +755,6 @@ void PresetBrowserView::onWheel(int x, int y, double dy, uint32_t)
     if (!preset_layout::list().contains(x, y))
         return;
     setScroll(scroll_ - dy * preset_layout::kRowHeight * 2);
-}
-
-void PresetBrowserView::onCloseRequested()
-{
-    hide();
-    if (onClosed_)
-        onClosed_();
 }
 
 } // namespace deh

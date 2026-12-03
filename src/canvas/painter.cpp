@@ -1,9 +1,24 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "painter.h"
 
 #include "font.h"
 
 #include <algorithm>
 #include <cmath>
+#include <sstream>
 #include <vector>
 
 namespace deh
@@ -12,6 +27,15 @@ namespace deh
 namespace
 {
 constexpr double kPi = 3.14159265358979323846;
+
+// device coordinates stay well inside int, so sums of them cannot overflow; nan goes to 0
+int toInt(double v)
+{
+    constexpr double kLimit = 1 << 29;
+    if (std::isnan(v))
+        return 0;
+    return (int)std::clamp(v, -kLimit, kLimit);
+}
 
 // share of a pixel covered at signed distance d from an edge feather pixels wide
 double coverage(double d, double feather)
@@ -33,10 +57,13 @@ template <typename Dist, typename Col>
 void cover(Canvas &c, double x0, double y0, double x1, double y1, double feather, double alpha,
            Dist &&dist, Col &&col)
 {
-    int ix0 = (int)std::floor(x0), iy0 = (int)std::floor(y0);
-    int ix1 = (int)std::ceil(x1), iy1 = (int)std::ceil(y1);
+    if (!(alpha > 0) || !std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) ||
+        !std::isfinite(y1))
+        return;
+    int ix0 = toInt(std::floor(x0)), iy0 = toInt(std::floor(y0));
+    int ix1 = toInt(std::ceil(x1)), iy1 = toInt(std::ceil(y1));
     auto a = Rect{ix0, iy0, ix1 - ix0, iy1 - iy0}.intersect(c.clip());
-    if (a.empty() || alpha <= 0)
+    if (a.empty())
         return;
     for (int y = a.y; y < a.bottom(); ++y) {
         auto *p = c.row(y);
@@ -44,7 +71,8 @@ void cover(Canvas &c, double x0, double y0, double x1, double y1, double feather
         for (int x = a.x; x < a.right(); ++x) {
             double px = x + 0.5;
             double k = coverage(dist(px, py), feather) * alpha;
-            if (k <= 0)
+            // also skips nan from degenerate shapes
+            if (!(k > 0))
                 continue;
             auto t = (uint32_t)std::lround(k * 255);
             if (!t)
@@ -60,13 +88,15 @@ Painter::Painter(Canvas &c, double scale) : c_(c), s_(scale > 0 ? scale : 1.0) {
 
 int Painter::px(double size) const
 {
-    return std::max(1, (int)std::lround(size * s_));
+    // a glyph bitmap is px squared, so a silly size must not reach the font
+    return std::clamp(toInt(std::round(size * s_)), 1, 1024);
 }
 
 Rect Painter::toDevice(const RectF &r) const
 {
-    int x0 = (int)std::floor(r.x * s_ + 1e-9), y0 = (int)std::floor(r.y * s_ + 1e-9);
-    int x1 = (int)std::ceil(r.right() * s_ - 1e-9), y1 = (int)std::ceil(r.bottom() * s_ - 1e-9);
+    int x0 = toInt(std::floor(r.x * s_ + 1e-9)), y0 = toInt(std::floor(r.y * s_ + 1e-9));
+    int x1 = toInt(std::ceil(r.right() * s_ - 1e-9));
+    int y1 = toInt(std::ceil(r.bottom() * s_ - 1e-9));
     return {x0, y0, x1 - x0, y1 - y0};
 }
 
@@ -232,11 +262,11 @@ double Painter::text(double x, double baseline, std::string_view s, Color c, dou
     std::vector<uint32_t> cps;
     Font::decode(s, cps);
     double pen = x * s_;
-    int base = (int)std::lround(baseline * s_);
+    int base = toInt(std::round(baseline * s_));
     auto clip = c_.clip();
     for (size_t i = 0; i < cps.size(); ++i) {
         auto &g = font.glyph(cps[i], p);
-        int gx = (int)std::lround(pen) + g.left, gy = base + g.top;
+        int gx = toInt(std::round(pen)) + g.left, gy = base + g.top;
         auto a = Rect{gx, gy, g.width, g.height}.intersect(clip);
         for (int y = a.y; y < a.bottom(); ++y) {
             auto *row = c_.row(y);
@@ -291,6 +321,59 @@ std::string Painter::fitted(std::string_view s, double width, double size) const
             return cut;
     }
     return {};
+}
+
+std::vector<std::string> Painter::wrap(std::string_view text, double width, double size,
+                                       size_t maxLines) const
+{
+    std::vector<std::string> lines;
+    auto push = [&](std::string l) {
+        while (!l.empty() && l.back() == ' ')
+            l.pop_back();
+        lines.push_back(std::move(l));
+    };
+    std::istringstream paragraphs{std::string(text)};
+    std::string para;
+    while (std::getline(paragraphs, para)) {
+        std::vector<std::string> pieces;
+        std::string cur;
+        for (char ch : para) {
+            cur += ch;
+            if (ch == ' ' || ch == '/') {
+                pieces.push_back(cur);
+                cur.clear();
+            }
+        }
+        if (!cur.empty())
+            pieces.push_back(cur);
+        std::string line;
+        for (auto &piece : pieces) {
+            if (textWidth(line + piece, size) <= width) {
+                line += piece;
+                continue;
+            }
+            if (!line.empty())
+                push(line);
+            std::string w = piece;
+            while (textWidth(w, size) > width && w.size() > 1) {
+                size_t cut = w.size();
+                while (cut > 1 && textWidth(std::string_view(w).substr(0, cut), size) > width) {
+                    --cut;
+                    while (cut > 1 && ((unsigned char)w[cut] & 0xC0) == 0x80)
+                        --cut;
+                }
+                push(w.substr(0, cut));
+                w = w.substr(cut);
+            }
+            line = w;
+        }
+        push(line);
+    }
+    if (lines.size() > maxLines) {
+        lines.resize(maxLines);
+        lines.back() = fitted(lines.back() + "\xE2\x80\xA6", width, size);
+    }
+    return lines;
 }
 
 PainterClip::PainterClip(Painter &p, const RectF &r)

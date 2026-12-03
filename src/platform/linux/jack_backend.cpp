@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "jack_backend.h"
 
 #include "jack_ports.h"
@@ -127,10 +141,16 @@ class JackBackend : public AudioBackend
     void stop() override
     {
         running_ = false;
-        // a dead server has no process thread left to finish, so do not wait forever
-        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-        while (inRender_ && std::chrono::steady_clock::now() < until)
+        // only a server that shut us down may never finish its cycle
+        auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (inRender_) {
+            auto now = std::chrono::steady_clock::now();
+            if (!shutdown_)
+                giveUp = now + std::chrono::seconds(1);
+            else if (now >= giveUp)
+                break;
             std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
     }
 
     void close() override

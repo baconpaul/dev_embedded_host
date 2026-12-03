@@ -1,9 +1,24 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "poll_main_loop.h"
 
 #include <clap/ext/posix-fd-support.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
@@ -59,6 +74,8 @@ bool PollMainLoop::modifyFd(int fd, uint32_t flags)
     if (it == fds_.end())
         return false;
     it->second.flags = flags;
+    // the plugin may have reopened it under the same number
+    it->second.invalid = false;
     return true;
 }
 
@@ -125,7 +142,11 @@ int PollMainLoop::runTimers()
         auto it = timers_.find(id);
         if (it == timers_.end())
             continue;
-        it->second.next = now + std::chrono::milliseconds(it->second.periodMs);
+        auto &t = it->second;
+        t.next += std::chrono::milliseconds(t.periodMs);
+        // a stalled loop skips the ticks it missed rather than running them back to back
+        if (t.next <= now)
+            t.next = now + std::chrono::milliseconds(t.periodMs);
         auto fn = it->second.fn;
         fn();
     }
@@ -134,8 +155,9 @@ int PollMainLoop::runTimers()
     auto next = Clock::time_point::max();
     for (auto &[id, t] : timers_)
         next = std::min(next, t.next);
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(next - Clock::now()).count();
-    return (int)std::clamp<long long>(ms, 0, 1000);
+    // rounded up, as waking early only spins until the timer is due
+    auto us = std::chrono::duration_cast<std::chrono::microseconds>(next - Clock::now()).count();
+    return (int)std::clamp<long long>((us + 999) / 1000, 0, 1000);
 }
 
 void PollMainLoop::iterate(int maxWaitMs)
@@ -160,6 +182,8 @@ void PollMainLoop::iterate(int maxWaitMs)
     if (wakeRead_ >= 0)
         pfds.push_back({wakeRead_, POLLIN, 0});
     for (auto &[fd, f] : fds_) {
+        if (f.invalid)
+            continue;
         short ev = 0;
         if (f.flags & CLAP_POSIX_FD_READ)
             ev |= POLLIN;
@@ -189,6 +213,12 @@ void PollMainLoop::iterate(int maxWaitMs)
             flags |= CLAP_POSIX_FD_WRITE;
         if (p.revents & (POLLERR | POLLHUP | POLLNVAL))
             flags |= CLAP_POSIX_FD_ERROR;
+        // a closed fd reports POLLNVAL on every pass, so tell its owner once
+        if (p.revents & POLLNVAL) {
+            std::fprintf(stderr, "[host] fd %d was closed while registered; no longer polling it\n",
+                         p.fd);
+            it->second.invalid = true;
+        }
         auto fn = it->second.fn;
         fn(flags);
     }

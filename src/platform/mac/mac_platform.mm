@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #import <Cocoa/Cocoa.h>
 
 #include "mac_platform.h"
@@ -9,22 +23,37 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <poll.h>
 #include <pthread.h>
+#include <vector>
 
-@interface DEHWindowDelegate : NSObject <NSWindowDelegate>
-@property(nonatomic, assign) deh::WindowListener *listener;
+@interface DEHWindowDelegate : NSObject <NSWindowDelegate> {
+  @public
+    std::function<void()> closeRequested;
+}
+// set around a programmatic resize, whose notification is not the user's
+@property(nonatomic, assign) BOOL settingSize;
 @end
 
 @implementation DEHWindowDelegate
 
 - (BOOL)windowShouldClose:(NSWindow *)sender
 {
-    // the listener may destroy the window and this delegate
+    // the handler may destroy the window and this delegate, and clear itself
     DEHWindowDelegate *keep = self;
-    if (keep.listener)
-        keep.listener->onCloseRequested();
+    auto fn = keep->closeRequested;
+    if (fn)
+        fn();
     return NO;
 }
+
+@end
+
+@interface DEHClapWindowDelegate : DEHWindowDelegate
+@property(nonatomic, assign) deh::WindowListener *listener;
+@end
+
+@implementation DEHClapWindowDelegate
 
 - (NSSize)windowWillResize:(NSWindow *)sender toSize:(NSSize)frameSize
 {
@@ -40,7 +69,8 @@
 
 - (void)windowDidResize:(NSNotification *)note
 {
-    if (!self.listener)
+    // as on x11, setContentSize does not echo back to the listener
+    if (!self.listener || self.settingSize)
         return;
     NSWindow *window = note.object;
     NSSize s = [window contentRectForFrameRect:window.frame].size;
@@ -235,6 +265,9 @@ static uint32_t modsFrom(NSEventModifierFlags f)
 
 - (void)keyDown:(NSEvent *)event
 {
+    // appkit sends no keyUp for a key pressed with command held
+    if (event.modifierFlags & NSEventModifierFlagCommand)
+        return;
     auto k = deh::keyFromMacKeyCode(event.keyCode);
     if (k == deh::KeyCode::Unknown)
         return;
@@ -254,6 +287,9 @@ static uint32_t modsFrom(NSEventModifierFlags f)
 
 - (void)flagsChanged:(NSEvent *)event
 {
+    // nor for a key released while command is held, so let go of everything now
+    if (event.modifierFlags & NSEventModifierFlagCommand)
+        [self releaseKeys];
     // shift has no key events; the device dependent bits tell left from right
     auto k = deh::keyFromMacKeyCode(event.keyCode);
     NSEventModifierFlags mask;
@@ -285,21 +321,14 @@ static uint32_t modsFrom(NSEventModifierFlags f)
 
 @end
 
-@interface DEHCanvasWindowDelegate : NSObject <NSWindowDelegate>
+@interface DEHCanvasWindowDelegate : DEHWindowDelegate
 @property(nonatomic, assign) deh::CanvasWindowListener *listener;
 @property(nonatomic, weak) DEHCanvasView *view;
 @end
 
 @implementation DEHCanvasWindowDelegate
 
-- (BOOL)windowShouldClose:(NSWindow *)sender
-{
-    DEHCanvasWindowDelegate *keep = self;
-    if (keep.listener)
-        keep.listener->onCloseRequested();
-    return NO;
-}
-
+// unlike a plain window this reports programmatic sizes too, as the x11 canvas does
 - (void)windowDidResize:(NSNotification *)note
 {
     NSSize s = self.view.bounds.size;
@@ -327,16 +356,56 @@ static uint32_t modsFrom(NSEventModifierFlags f)
 @interface DEHAppDelegate : NSObject <NSApplicationDelegate> {
   @public
     std::function<void()> quitHandler;
+    // quit events from logout, restart or the dock, answered once shutdown is done
+    std::vector<NSAppleEventManagerSuspensionID> pendingQuits;
 }
+- (void)installQuitHandler;
+- (void)replyToQuits;
 @end
 
 @implementation DEHAppDelegate
 
+- (void)installQuitHandler
+{
+    [[NSAppleEventManager sharedAppleEventManager] setEventHandler:self
+                                                       andSelector:@selector(handleQuit:
+                                                                         withReplyEvent:)
+                                                     forEventClass:kCoreEventClass
+                                                        andEventID:kAEQuitApplication];
+}
+
+- (void)applicationWillFinishLaunching:(NSNotification *)note
+{
+    // appkit installs its own quit handler as it launches
+    [self installQuitHandler];
+}
+
+// terminate: would block in a nested run loop; hold the event and reply after the shutdown
+- (void)handleQuit:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)reply
+{
+    if (!quitHandler) {
+        [NSApp terminate:nil];
+        return;
+    }
+    pendingQuits.push_back(
+        [[NSAppleEventManager sharedAppleEventManager] suspendCurrentAppleEvent]);
+    quitHandler();
+}
+
+- (void)replyToQuits
+{
+    for (auto id : pendingQuits)
+        [[NSAppleEventManager sharedAppleEventManager] resumeWithSuspensionID:id];
+    pendingQuits.clear();
+}
+
+// the quit menu item; nothing outside waits on the answer
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender
 {
+    if (!quitHandler)
+        return NSTerminateNow;
     // quit through the app so the plugin is shut down in order
-    if (quitHandler)
-        quitHandler();
+    quitHandler();
     return NSTerminateCancel;
 }
 
@@ -440,7 +509,10 @@ class MacMainLoop : public MainLoop
     void run() override
     {
         dispatch_async(dispatch_get_main_queue(), ^{
-          [NSApp activateIgnoringOtherApps:YES];
+          if (@available(macOS 14.0, *))
+              [NSApp activate];
+          else
+              [NSApp activateIgnoringOtherApps:YES];
         });
         [NSApp run];
     }
@@ -511,6 +583,10 @@ class MacMainLoop : public MainLoop
             flags |= CLAP_POSIX_FD_READ;
         if (types & kCFFileDescriptorWriteCallBack)
             flags |= CLAP_POSIX_FD_WRITE;
+        // CFFileDescriptor has no error callback; ask, as the poll loop would have been told
+        pollfd p{fd, 0, 0};
+        if (::poll(&p, 1, 0) > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)))
+            flags |= CLAP_POSIX_FD_ERROR;
         auto fn = it->second.fn;
         fn(flags);
         // callbacks are one shot; re-arm unless the fd went away meanwhile
@@ -524,10 +600,13 @@ class MacMainLoop : public MainLoop
     TimerId nextTimer_{1};
 };
 
-class MacWindow : public Window
+// the NSWindow both window kinds share, with its delegate
+class NativeWindow
 {
   public:
-    MacWindow(const WindowSpec &spec, WindowListener *listener)
+    NativeWindow(const WindowSpec &spec, NSView *content, DEHWindowDelegate *delegate,
+                 std::function<void()> closeRequested)
+        : delegate_(delegate)
     {
         NSWindowStyleMask style =
             NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
@@ -539,50 +618,81 @@ class MacWindow : public Window
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
         window_.releasedWhenClosed = NO;
-        content_ = [[NSView alloc] initWithFrame:rect];
-        window_.contentView = content_;
-        delegate_ = [DEHWindowDelegate new];
-        delegate_.listener = listener;
+        content.frame = rect;
+        window_.contentView = content;
+        delegate_->closeRequested = std::move(closeRequested);
         window_.delegate = delegate_;
         setTitle(spec.title);
         [window_ center];
     }
 
-    ~MacWindow() override
+    ~NativeWindow()
     {
-        delegate_.listener = nullptr;
+        delegate_->closeRequested = nullptr;
         window_.delegate = nil;
         [window_ orderOut:nil];
         [window_ close];
     }
 
-    void setTitle(const std::string &title) override
+    NSWindow *window() const { return window_; }
+
+    void setTitle(const std::string &title)
     {
         window_.title = [NSString stringWithUTF8String:title.c_str()] ?: @"";
     }
 
-    void setContentSize(uint32_t width, uint32_t height) override
+    void setContentSize(uint32_t width, uint32_t height)
     {
+        delegate_.settingSize = YES;
         [window_ setContentSize:NSMakeSize(width, height)];
+        delegate_.settingSize = NO;
     }
 
-    void contentSize(uint32_t &width, uint32_t &height) const override
+    static void sizeOf(NSView *view, uint32_t &width, uint32_t &height)
     {
-        NSSize s = content_.frame.size;
+        NSSize s = view.bounds.size;
         width = (uint32_t)std::lround(s.width);
         height = (uint32_t)std::lround(s.height);
+    }
+
+  private:
+    NSWindow *window_;
+    DEHWindowDelegate *delegate_;
+};
+
+class MacWindow : public Window
+{
+  public:
+    MacWindow(const WindowSpec &spec, WindowListener *listener)
+        : content_([NSView new]), delegate_(makeDelegate(listener)),
+          native_(spec, content_, delegate_, [listener] {
+              if (listener)
+                  listener->onCloseRequested();
+          })
+    {}
+
+    ~MacWindow() override { delegate_.listener = nullptr; }
+
+    void setTitle(const std::string &title) override { native_.setTitle(title); }
+    void setContentSize(uint32_t width, uint32_t height) override
+    {
+        native_.setContentSize(width, height);
+    }
+    void contentSize(uint32_t &width, uint32_t &height) const override
+    {
+        NativeWindow::sizeOf(content_, width, height);
     }
 
     void setResizable(bool resizable) override
     {
         if (resizable)
-            window_.styleMask |= NSWindowStyleMaskResizable;
+            native_.window().styleMask |= NSWindowStyleMaskResizable;
         else
-            window_.styleMask &= ~NSWindowStyleMaskResizable;
+            native_.window().styleMask &= ~NSWindowStyleMaskResizable;
     }
 
-    void show() override { [window_ makeKeyAndOrderFront:nil]; }
-    void hide() override { [window_ orderOut:nil]; }
+    void show() override { [native_.window() makeKeyAndOrderFront:nil]; }
+    void hide() override { [native_.window() orderOut:nil]; }
 
     clap_window_t clapWindow() const override
     {
@@ -593,76 +703,57 @@ class MacWindow : public Window
     }
 
   private:
-    NSWindow *window_;
+    static DEHClapWindowDelegate *makeDelegate(WindowListener *listener)
+    {
+        DEHClapWindowDelegate *d = [DEHClapWindowDelegate new];
+        d.listener = listener;
+        return d;
+    }
+
     NSView *content_;
-    DEHWindowDelegate *delegate_;
+    DEHClapWindowDelegate *delegate_;
+    NativeWindow native_;
 };
 
 class MacCanvasWindow : public CanvasWindow
 {
   public:
     MacCanvasWindow(const WindowSpec &spec, CanvasWindowListener *listener)
+        : view_(makeView(spec, listener)), delegate_(makeDelegate(listener, view_)),
+          native_(spec, view_, delegate_, [listener] {
+              if (listener)
+                  listener->onCloseRequested();
+          })
     {
-        NSWindowStyleMask style =
-            NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
-        if (spec.resizable)
-            style |= NSWindowStyleMaskResizable;
-        NSRect rect = NSMakeRect(0, 0, spec.width, spec.height);
-        window_ = [[NSWindow alloc] initWithContentRect:rect
-                                              styleMask:style
-                                                backing:NSBackingStoreBuffered
-                                                  defer:NO];
-        window_.releasedWhenClosed = NO;
-        view_ = [[DEHCanvasView alloc] initWithFrame:rect];
-        view_.listener = listener;
-        view_.dirty = YES;
-        view_.highResolution = spec.highResolution;
-        window_.contentView = view_;
-        delegate_ = [DEHCanvasWindowDelegate new];
-        delegate_.listener = listener;
-        delegate_.view = view_;
-        window_.delegate = delegate_;
-        [window_ makeFirstResponder:view_];
-        setTitle(spec.title);
-        [window_ center];
+        [native_.window() makeFirstResponder:view_];
     }
 
     ~MacCanvasWindow() override
     {
         view_.listener = nullptr;
         delegate_.listener = nullptr;
-        window_.delegate = nil;
-        [window_ orderOut:nil];
-        [window_ close];
     }
 
-    void setTitle(const std::string &title) override
-    {
-        window_.title = [NSString stringWithUTF8String:title.c_str()] ?: @"";
-    }
-
+    void setTitle(const std::string &title) override { native_.setTitle(title); }
     void setContentSize(uint32_t width, uint32_t height) override
     {
-        [window_ setContentSize:NSMakeSize(width, height)];
+        native_.setContentSize(width, height);
     }
-
     void contentSize(uint32_t &width, uint32_t &height) const override
     {
-        NSSize s = view_.bounds.size;
-        width = (uint32_t)std::lround(s.width);
-        height = (uint32_t)std::lround(s.height);
+        NativeWindow::sizeOf(view_, width, height);
     }
 
     void show() override
     {
-        [window_ makeKeyAndOrderFront:nil];
-        [window_ makeFirstResponder:view_];
+        [native_.window() makeKeyAndOrderFront:nil];
+        [native_.window() makeFirstResponder:view_];
     }
 
     void hide() override
     {
         [view_ releaseKeys];
-        [window_ orderOut:nil];
+        [native_.window() orderOut:nil];
     }
 
     void invalidate() override
@@ -672,9 +763,27 @@ class MacCanvasWindow : public CanvasWindow
     }
 
   private:
-    NSWindow *window_;
+    static DEHCanvasView *makeView(const WindowSpec &spec, CanvasWindowListener *listener)
+    {
+        DEHCanvasView *v = [DEHCanvasView new];
+        v.listener = listener;
+        v.dirty = YES;
+        v.highResolution = spec.highResolution;
+        return v;
+    }
+
+    static DEHCanvasWindowDelegate *makeDelegate(CanvasWindowListener *listener,
+                                                 DEHCanvasView *view)
+    {
+        DEHCanvasWindowDelegate *d = [DEHCanvasWindowDelegate new];
+        d.listener = listener;
+        d.view = view;
+        return d;
+    }
+
     DEHCanvasView *view_;
     DEHCanvasWindowDelegate *delegate_;
+    NativeWindow native_;
 };
 
 class MacPlatform : public Platform
@@ -686,17 +795,29 @@ class MacPlatform : public Platform
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         delegate_ = [DEHAppDelegate new];
         NSApp.delegate = delegate_;
+        // when the app has already launched, applicationWillFinishLaunching will not come
+        [delegate_ installQuitHandler];
         buildMenu();
     }
 
-    ~MacPlatform() override { NSApp.delegate = nil; }
+    ~MacPlatform() override
+    {
+        [delegate_ replyToQuits];
+        [[NSAppleEventManager sharedAppleEventManager]
+            removeEventHandlerForEventClass:kCoreEventClass
+                                 andEventID:kAEQuitApplication];
+        NSApp.delegate = nil;
+    }
 
     MainLoop &loop() override { return loop_; }
     const char *clapWindowApi() const override { return CLAP_WINDOW_API_COCOA; }
     bool usesPhysicalPixels() const override { return false; }
+    // the screen new windows open on: the key window's, else the main one
     double displayScale() const override
     {
-        return NSScreen.mainScreen ? NSScreen.mainScreen.backingScaleFactor : 1.0;
+        NSWindow *w = NSApp.keyWindow ?: NSApp.mainWindow;
+        NSScreen *screen = w.screen ?: NSScreen.mainScreen;
+        return screen ? screen.backingScaleFactor : 1.0;
     }
 
     std::unique_ptr<Window> createWindow(const WindowSpec &spec, WindowListener *listener) override
@@ -748,6 +869,15 @@ class MacPlatform : public Platform
 };
 
 } // namespace
+
+bool macWindowServerAvailable()
+{
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (!session)
+        return false;
+    CFRelease(session);
+    return true;
+}
 
 std::unique_ptr<Platform> makeMacPlatform()
 {

@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef SAW_FILTER_GUI_H
 #define SAW_FILTER_GUI_H
 
@@ -10,7 +24,7 @@
 namespace sawfilter
 {
 
-struct SawFilter;
+class SawFilter;
 class Gui;
 
 // a native window showing the gui's canvas
@@ -45,6 +59,21 @@ class Gui
     SawFilter &plugin;
     std::unique_ptr<View> view;
     deh::Canvas canvas{kGuiWidth, kGuiHeight};
+
+    // clap.gui's set_parent, show and hide
+    bool attach(const clap_window_t *window);
+    bool show() { return view && view->show(); }
+    bool hide() { return view && view->hide(); }
+    void onTimer(clap_id id)
+    {
+        if (view)
+            view->onTimer(id);
+    }
+    void onFd(int fd, clap_posix_fd_flags_t flags)
+    {
+        if (view)
+            view->onFd(fd, flags);
+    }
 
     void markDirty() { dirty_ = true; }
     // pulls changes from the plugin and repaints the view if anything moved

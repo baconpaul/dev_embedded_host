@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "params.h"
 
 #include <algorithm>
@@ -13,6 +27,8 @@ namespace
 {
 constexpr uint32_t kStateVersion = 1;
 constexpr uint8_t kMagic[4] = {'S', 'A', 'W', 'F'};
+constexpr size_t kHeaderBytes = 12;
+constexpr size_t kPairBytes = 12;
 
 void putU32(std::vector<uint8_t> &out, uint32_t v)
 {
@@ -142,13 +158,13 @@ bool parseValue(clap_id id, const char *text, double &v)
         ++end;
     bool kilo = *end == 'k' || *end == 'K';
     bool milli = end[0] == 'm' && end[1] == 's';
-    bool percent = *end == '%';
     switch (id) {
     case kCutoff:
         v = cutoffFromHz(kilo ? n * 1000.0 : n);
         break;
     case kResonance:
-        v = percent || n > 1.0 ? n / 100.0 : n;
+        // shown as a percentage, so read as one with or without the sign
+        v = n / 100.0;
         break;
     case kRelease:
         v = milli ? n / 1000.0 : n;
@@ -176,14 +192,15 @@ std::vector<uint8_t> saveState(const Values &v)
 bool loadState(const uint8_t *data, size_t size, Values &v)
 {
     v = defaultValues();
-    if (!data || size < 4 || std::memcmp(data, kMagic, 4) != 0)
+    if (!data || size < kHeaderBytes || std::memcmp(data, kMagic, 4) != 0)
         return false;
-    if (size < 12)
-        return true;
-    // later versions only append, so any version reads as far as it goes
+    uint32_t version = getU32(data + 4);
+    if (version < 1 || version > kStateVersion)
+        return false;
     uint32_t count = getU32(data + 8);
-    size_t pos = 12;
-    for (uint32_t i = 0; i < count && pos + 12 <= size; ++i, pos += 12) {
+    if (count > (size - kHeaderBytes) / kPairBytes)
+        return false;
+    for (size_t i = 0, pos = kHeaderBytes; i < count; ++i, pos += kPairBytes) {
         int index = paramIndex(getU32(data + pos));
         if (index >= 0)
             v[(size_t)index] = clampValue(index, getF64(data + pos + 4));

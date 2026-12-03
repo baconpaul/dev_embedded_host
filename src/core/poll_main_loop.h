@@ -1,3 +1,17 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #ifndef DEH_CORE_POLL_MAIN_LOOP_H
 #define DEH_CORE_POLL_MAIN_LOOP_H
 
@@ -51,6 +65,7 @@ class PollMainLoop : public MainLoop
     {
         uint32_t flags;
         FdCallback fn;
+        bool invalid{false};
     };
 
     void wake();

@@ -1,7 +1,23 @@
+/*
+ * dev_embedded_host
+ *
+ * A CLAP test host for macOS and Linux, with an emulated handheld for the
+ * clap.embedded-hardware extension.
+ *
+ * Copyright 2026, Paul Walker and Various authors, as described in the github
+ * transaction log.
+ *
+ * This source repo is released under the MIT license.
+ *
+ * The source code and license are at https://github.com/baconpaul/dev_embedded_host
+ */
+
 #include "font.h"
 
 #include "stb_truetype.h"
+#include "utf8.h"
 
+#include <algorithm>
 #include <unordered_map>
 
 namespace deh
@@ -10,14 +26,46 @@ namespace deh
 extern const unsigned char kInterSemiBold[];
 extern const size_t kInterSemiBold_size;
 
+namespace
+{
+// a view draws in a handful of sizes; a resize or zoom walks through others
+constexpr size_t kCachedSizes = 6;
+constexpr size_t kGlyphsPerSize = 512;
+} // namespace
+
 struct Font::Impl
 {
     stbtt_fontinfo info{};
     bool ok{false};
     int ascent{0}, descent{0}, capHeight{0};
-    std::unordered_map<uint64_t, Glyph> cache;
+    struct Size
+    {
+        int px;
+        uint64_t used;
+        std::unordered_map<uint32_t, Glyph> glyphs;
+    };
+    std::vector<Size> sizes;
+    uint64_t tick{0};
 
     float scale(int px) const { return stbtt_ScaleForMappingEmToPixels(&info, (float)px); }
+
+    std::unordered_map<uint32_t, Glyph> &cacheFor(int px)
+    {
+        ++tick;
+        for (auto &s : sizes) {
+            if (s.px == px) {
+                s.used = tick;
+                return s.glyphs;
+            }
+        }
+        if (sizes.size() >= kCachedSizes) {
+            auto lru = std::min_element(sizes.begin(), sizes.end(),
+                                        [](auto &a, auto &b) { return a.used < b.used; });
+            sizes.erase(lru);
+        }
+        sizes.push_back({px, tick, {}});
+        return sizes.back().glyphs;
+    }
 };
 
 Font &Font::ui()
@@ -52,10 +100,12 @@ bool Font::valid() const
 
 const Font::Glyph &Font::glyph(uint32_t codepoint, int px)
 {
-    uint64_t key = ((uint64_t)(uint32_t)px << 32) | codepoint;
-    auto it = impl_->cache.find(key);
-    if (it != impl_->cache.end())
+    auto &cache = impl_->cacheFor(px);
+    auto it = cache.find(codepoint);
+    if (it != cache.end())
         return it->second;
+    if (cache.size() >= kGlyphsPerSize)
+        cache.clear();
     Glyph g;
     if (impl_->ok && px > 0) {
         float s = impl_->scale(px);
@@ -77,7 +127,15 @@ const Font::Glyph &Font::glyph(uint32_t codepoint, int px)
             g.width = g.height = 0;
         }
     }
-    return impl_->cache.emplace(key, std::move(g)).first->second;
+    return cache.emplace(codepoint, std::move(g)).first->second;
+}
+
+size_t Font::cachedGlyphs() const
+{
+    size_t n = 0;
+    for (auto &s : impl_->sizes)
+        n += s.glyphs.size();
+    return n;
 }
 
 double Font::kern(uint32_t a, uint32_t b, int px) const
@@ -111,37 +169,7 @@ double Font::width(std::string_view utf8, int px)
 void Font::decode(std::string_view s, std::vector<uint32_t> &out)
 {
     out.clear();
-    size_t i = 0;
-    while (i < s.size()) {
-        auto c = (unsigned char)s[i];
-        int extra = c < 0x80           ? 0
-                    : (c >> 5) == 0x6  ? 1
-                    : (c >> 4) == 0xe  ? 2
-                    : (c >> 3) == 0x1e ? 3
-                                       : -1;
-        if (extra < 0 || i + (size_t)extra >= s.size()) {
-            out.push_back(0xfffd);
-            ++i;
-            continue;
-        }
-        uint32_t cp = extra == 0 ? c : (uint32_t)(c & (0x3f >> extra));
-        bool good = true;
-        for (int k = 1; k <= extra; ++k) {
-            auto cc = (unsigned char)s[i + (size_t)k];
-            if ((cc & 0xc0) != 0x80) {
-                good = false;
-                break;
-            }
-            cp = (cp << 6) | (cc & 0x3f);
-        }
-        if (!good) {
-            out.push_back(0xfffd);
-            ++i;
-            continue;
-        }
-        out.push_back(cp);
-        i += (size_t)extra + 1;
-    }
+    forEachCodepoint(s, [&](uint32_t cp) { out.push_back(cp); });
 }
 
 } // namespace deh
