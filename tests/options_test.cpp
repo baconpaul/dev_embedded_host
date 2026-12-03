@@ -1,0 +1,150 @@
+#include "app/options.h"
+
+#include <catch2/catch_test_macros.hpp>
+
+using namespace deh;
+
+namespace
+{
+Options ok(std::vector<std::string> args)
+{
+    Options o;
+    std::string err;
+    if (!parseOptions(args, o, err))
+        FAIL(err);
+    return o;
+}
+
+std::string fails(std::vector<std::string> args)
+{
+    Options o;
+    std::string err;
+    REQUIRE_FALSE(parseOptions(args, o, err));
+    REQUIRE_FALSE(err.empty());
+    return err;
+}
+} // namespace
+
+TEST_CASE("a bare path defaults to the clap gui with native audio")
+{
+    auto o = ok({"Six Sines.clap"});
+    REQUIRE(o.pluginPath == "Six Sines.clap");
+    REQUIRE(o.clapGui);
+    REQUIRE_FALSE(o.embeddedGui);
+    REQUIRE_FALSE(o.remoteControls);
+    REQUIRE_FALSE(o.list);
+    REQUIRE_FALSE(o.print);
+    REQUIRE(o.audio == Options::Audio::Native);
+    REQUIRE(o.sampleRate == 48000.0);
+    REQUIRE(o.blockSize == 256);
+    REQUIRE(o.midiIn.empty());
+    REQUIRE(o.runForSeconds == 0);
+}
+
+TEST_CASE("view flags combine and --all turns on all four")
+{
+    auto o = ok({"--embeddedgui", "p.clap", "--remotecontrols"});
+    REQUIRE_FALSE(o.clapGui);
+    REQUIRE(o.embeddedGui);
+    REQUIRE(o.remoteControls);
+    REQUIRE_FALSE(o.presets);
+
+    auto a = ok({"--all", "p.clap"});
+    REQUIRE(a.clapGui);
+    REQUIRE(a.embeddedGui);
+    REQUIRE(a.remoteControls);
+    REQUIRE(a.presets);
+
+    auto pr = ok({"--presets", "p.clap"});
+    REQUIRE(pr.presets);
+    REQUIRE_FALSE(pr.clapGui);
+
+    auto pp = ok({"--print-presets", "p.clap"});
+    REQUIRE(pp.printPresets);
+    REQUIRE_FALSE(pp.clapGui);
+
+    auto c = ok({"--clapgui", "--remotecontrols", "p.clap"});
+    REQUIRE(c.clapGui);
+    REQUIRE_FALSE(c.embeddedGui);
+    REQUIRE(c.remoteControls);
+}
+
+TEST_CASE("list, print and validate do not open a default view")
+{
+    auto l = ok({"--list", "p.clap"});
+    REQUIRE(l.list);
+    REQUIRE_FALSE(l.clapGui);
+
+    auto p = ok({"--print", "p.clap"});
+    REQUIRE(p.print);
+    REQUIRE_FALSE(p.clapGui);
+
+    auto v = ok({"--validate", "p.clap"});
+    REQUIRE(v.validate);
+    REQUIRE(v.print);
+    REQUIRE_FALSE(v.clapGui);
+}
+
+TEST_CASE("valued options accept a separate or an inline value")
+{
+    auto o = ok({"--plugin-id", "org.surge-synth-team.six-sines", "--audio=null", "--sample-rate",
+                 "44100", "--block-size=512", "--midi-in", "Keystation", "--screen", "640x480",
+                 "--run-for", "2.5", "p.clap"});
+    REQUIRE(o.pluginId == "org.surge-synth-team.six-sines");
+    REQUIRE(o.audio == Options::Audio::Null);
+    REQUIRE(o.sampleRate == 44100.0);
+    REQUIRE(o.blockSize == 512);
+    REQUIRE(o.midiIn == "Keystation");
+    REQUIRE(o.screenWidth == 640);
+    REQUIRE(o.screenHeight == 480);
+    REQUIRE(o.runForSeconds == 2.5);
+    REQUIRE(ok({"--midi-in", "none", "p.clap"}).midiIn == "none");
+    REQUIRE(ok({"--audio", "native", "p.clap"}).audio == Options::Audio::Native);
+}
+
+TEST_CASE("help needs no path")
+{
+    REQUIRE(ok({"--help"}).help);
+    REQUIRE(ok({"-h"}).help);
+    REQUIRE(usageText().find("--remotecontrols") != std::string::npos);
+}
+
+TEST_CASE("bad command lines are refused with a reason")
+{
+    fails({});
+    fails({"--print"});
+    fails({"a.clap", "b.clap"});
+    fails({"--bogus", "p.clap"});
+    fails({"-x", "p.clap"});
+    fails({"p.clap", "--plugin-id"});
+    fails({"--audio", "jack", "p.clap"});
+    fails({"--sample-rate", "fast", "p.clap"});
+    fails({"--sample-rate", "100", "p.clap"});
+    fails({"--block-size", "0", "p.clap"});
+    fails({"--block-size", "-5", "p.clap"});
+    fails({"--block-size", "12a", "p.clap"});
+    fails({"--screen", "800x600", "p.clap"});
+    fails({"--screen", "big", "p.clap"});
+    fails({"--run-for", "0", "p.clap"});
+    fails({"--run-for", "-1", "p.clap"});
+    fails({"--list=yes", "p.clap"});
+    fails({"--midi-in=", "p.clap"});
+    REQUIRE(fails({"--wat", "p.clap"}).find("--wat") != std::string::npos);
+}
+
+TEST_CASE("a leading tilde expands to home")
+{
+    REQUIRE(expandHome("~/x.clap", "/home/me") == "/home/me/x.clap");
+    REQUIRE(expandHome("~", "/home/me") == "/home/me");
+    REQUIRE(expandHome("/abs/x.clap", "/home/me") == "/abs/x.clap");
+    REQUIRE(expandHome("~other/x.clap", "/home/me") == "~other/x.clap");
+    REQUIRE(expandHome("~/x.clap", nullptr) == "~/x.clap");
+}
+
+TEST_CASE("--housing-color takes a #rrggbb colour")
+{
+    REQUIRE(ok({"--housing-color", "#102030", "p.clap"}).housingColor == "#102030");
+    REQUIRE(ok({"p.clap"}).housingColor.empty());
+    REQUIRE(fails({"--housing-color", "red", "p.clap"}).find("#") != std::string::npos);
+    fails({"--housing-color", "#12345", "p.clap"});
+}
