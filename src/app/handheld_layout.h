@@ -27,17 +27,28 @@ namespace deh
 
 constexpr int kHandheldMenuItems = 3;
 constexpr int kHandheldFooterLine = 16;
+// logical units per millimetre of case, which shows a 640x480 screen 1:1
+constexpr double kHandheldScale = 8.0;
+// the largest window the handheld opens at before it draws smaller
+constexpr int kHandheldMaxWidth = 1440;
+constexpr int kHandheldMaxHeight = 900;
 
 // where everything is drawn, in logical units, from the device's millimetre geometry
 struct HandheldLayout
 {
-    // logical units per millimetre: the screen's pixels per millimetre, so it shows 1:1
-    double scale{4.0};
+    // logical units per millimetre: kHandheldScale, less when that would not fit kHandheldMax*
+    double scale{kHandheldScale};
+    // the screen rect's width over the screen's own; 1 shows it 1:1
+    double zoom{1.0};
+    // the screen's own pixels, which the screen rect shows scaled
+    int screenPixelWidth{0}, screenPixelHeight{0};
+    // the footer's key help broken into short lines for a narrow window
+    bool narrowFooter{false};
     int width{0}, height{0};
     // the main panel and the top panel's strip above it
     Rect caseRect;
     Rect topStrip;
-    // the screen at its native size, one screen pixel per logical unit
+    // where the screen is drawn
     Rect screen;
     Rect footer;
     int screenIndex{-1};
@@ -46,7 +57,10 @@ struct HandheldLayout
 
     // the input or output under the point, or -1; a push switch yields to its parent
     int elementAt(const embedded::Device &d, int x, int y) const;
+    // in window units, to hit
     Rect menuItem(int index) const;
+    // in the screen's own pixels, to draw
+    Rect menuItemOnScreen(int index) const;
 };
 
 HandheldLayout handheldLayout(const embedded::Device &d);
@@ -69,7 +83,7 @@ struct HandheldKey
     int dx{0}, dy{0};
 };
 HandheldKey handheldKeyBinding(KeyCode k);
-std::string handheldFooter();
+std::string handheldFooter(bool narrow = false);
 
 } // namespace deh
 

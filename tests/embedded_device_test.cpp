@@ -14,13 +14,17 @@
 
 #include "core/embedded/device.h"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <cstring>
 #include <set>
+#include <string>
+#include <utility>
 
 using namespace deh::embedded;
+using Catch::Approx;
 
 namespace
 {
@@ -176,6 +180,71 @@ TEST_CASE("handheld: elements sit on their panels")
     CHECK(screen->width == 640);
     CHECK(screen->height == 480);
     CHECK(screen->color_format == CLAP_EMBEDDED_HARDWARE_DISPLAY_COLOR_FORMAT_XRGB8888);
+}
+
+TEST_CASE("handheld: every form and resolution keeps elements on their panels")
+{
+    for (auto form : {HandheldForm::Landscape, HandheldForm::Vertical})
+        for (auto [w, h] : {std::pair{640u, 480u},
+                            {320u, 240u},
+                            {1280u, 720u},
+                            {480u, 640u},
+                            {128u, 4096u},
+                            {4096u, 128u}}) {
+            auto d = makeHandheld(w, h, form);
+            INFO((form == HandheldForm::Vertical ? "vertical " : "landscape ") << w << "x" << h);
+            for (auto &e : d.elements) {
+                if (e.flags & CLAP_EMBEDDED_HARDWARE_FLAG_NO_GEOMETRY)
+                    continue;
+                INFO("element " << e.id);
+                auto *p = d.panel(e.panel_id);
+                CHECK(e.x_mm - e.width_mm / 2 >= 0);
+                CHECK(e.y_mm - e.height_mm / 2 >= 0);
+                CHECK(e.x_mm + e.width_mm / 2 <= p->width_mm + 1e-9);
+                CHECK(e.y_mm + e.height_mm / 2 <= p->height_mm + 1e-9);
+            }
+            auto *screen = d.element(ids::kScreen);
+            auto *dd = d.display((size_t)d.elementIndex(ids::kScreen));
+            REQUIRE(dd);
+            CHECK(dd->width == w);
+            CHECK(dd->height == h);
+            // the screen keeps its aspect and fills its box one way
+            CHECK(screen->width_mm / screen->height_mm == Approx((double)w / h));
+            CHECK(screen->width_mm <= kScreenBoxWidthMm + 1e-9);
+            CHECK(screen->height_mm <= kScreenBoxHeightMm + 1e-9);
+            CHECK((screen->width_mm == Approx(kScreenBoxWidthMm) ||
+                   screen->height_mm == Approx(kScreenBoxHeightMm)));
+        }
+}
+
+TEST_CASE("handheld: the vertical form has the same controls, no stick lights and a clear case")
+{
+    auto wide = makeHandheld();
+    auto tall = makeHandheld(640, 480, HandheldForm::Vertical);
+    CHECK(std::string(tall.info.product) == "Emu Handheld Vertical");
+    CHECK(std::string(tall.info.model_id) != std::string(wide.info.model_id));
+    CHECK(tall.translucentHousing);
+    CHECK_FALSE(wide.translucentHousing);
+    CHECK(tall.housingColor == kDefaultVerticalHousingColor);
+    CHECK(tall.elementIndex(ids::kStickLRing) < 0);
+    CHECK(tall.elementIndex(ids::kStickRRing) < 0);
+    CHECK(tall.byRole(CLAP_EMBEDDED_HARDWARE_OUTPUT_LED_STICK_L) == nullptr);
+    CHECK(tall.elements.size() == wide.elements.size() - 2);
+    for (auto &e : tall.elements)
+        CHECK(wide.element(e.id) != nullptr);
+
+    // portrait: taller than wide, the screen above every control on the main panel
+    auto *main = tall.panel(ids::kPanelMain);
+    CHECK(main->height_mm > main->width_mm);
+    auto *screen = tall.element(ids::kScreen);
+    double screenBottom = screen->y_mm + screen->height_mm / 2;
+    for (auto &e : tall.elements)
+        if (e.panel_id == ids::kPanelMain && e.id != ids::kScreen &&
+            !(e.flags & CLAP_EMBEDDED_HARDWARE_FLAG_NO_GEOMETRY))
+            CHECK(e.y_mm - e.height_mm / 2 > screenBottom);
+    // coloured letters on the face buttons
+    CHECK(tall.element(ids::kFaceNorth)->label_color.blue > 200);
+    CHECK(tall.element(ids::kFaceEast)->label_color.red > 200);
 }
 
 TEST_CASE("handheld: each element has exactly the details its kind names")

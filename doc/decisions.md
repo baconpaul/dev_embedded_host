@@ -179,7 +179,8 @@ usage: dev_embedded_host [options] <path.clap>
   --sample-rate <hz>     requested sample rate (default 48000)
   --block-size <n>       requested block size (default 256)
   --midi-in <name|index|none>  midi inputs to open (default: all)
-  --screen <WxH>         handheld display size, only 640x480 for now
+  --resolution <WxH>     the handheld's screen in pixels (default 640x480)
+  --vertical-handheld    a portrait handheld, screen above the controls
   --housing-color <#rrggbb>  the handheld's case colour
   --run-for <seconds>    quit after this long
   -h, --help             this text
@@ -230,8 +231,29 @@ Keyboard binding (shown in the window's footer):
 
 Stick keys push full throw, diagonals onto the gate's circle (0.707 each way). Mouse
 clicks on the drawn controls press them too; a stick follows a left drag to the edge of
-its well and springs back on release, and a right click is its click. `--screen` is parsed now but only
-640x480 is accepted until the device model is made size-driven.
+its well and springs back on release, and a right click is its click.
+
+The geometry is built round the screen's shape, not its pixel count: these are made up
+devices, and the case is a picture to put the plugin's frame in. `--resolution WxH` (128 to
+4096 a side) fits the screen, aspect kept, into an 80 x 60 mm box; the landscape case keeps
+36 mm of controls each side of it and is at least 73 mm deep, deeper for a taller screen,
+with everything centred. The case is drawn at 8 points a millimetre, so 640x480 is 1:1,
+shrunk to fit when the window would be wider than 1440 or taller than 900 points (a 14 inch
+laptop less its menu and title bars). The screen's contents, the host menu included, are
+drawn in its own pixels and scaled into the screen's rect by area averaging
+(`Painter::pixelsSmooth`), which copies whole number scales exactly, so 1:1 and a 2x display
+stay sharp and any other scale blurs rather than drops pixels.
+
+`--vertical-handheld` is a second form, "Emu Handheld Vertical"
+(`org.example.dev-embedded-host.handheld-vertical`), after the RG35XX Pro: portrait, the
+screen at the top, the d-pad and the face buttons under it with MENU between them and
+SELECT and START below MENU, the sticks at the bottom with the status LED between them.
+Same ids and roles, the same Shoulders panel, but no stick rings (94 and 95 are absent), so
+it tests a plugin against a device with fewer outputs. Its face buttons have coloured
+letters (X blue, Y green, A red, B yellow). Its default housing is a clear teal
+(`#2aa59b`), drawn translucent: the board, the screws and the controls' wells show through,
+which is the host's own drawing (`Device::translucentHousing`), not something the extension
+describes. The key help folds onto short lines under a narrow window.
 
 ## D9. Example plugin: "Saw Filter"
 

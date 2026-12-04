@@ -514,6 +514,44 @@ TEST_CASE("painter text inks within its measured width")
     CHECK(30 - top == Approx(p.capHeight(20)).margin(2));
 }
 
+TEST_CASE("painter scales pixels smoothly, copying whole number scales exactly")
+{
+    // a one pixel checker of two colours, with the spare top byte set as a frame may have it
+    const Color a = 0xff204060u, b = 0xffa0c0e0u;
+    std::vector<uint32_t> src(8 * 8);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x)
+            src[(size_t)y * 8 + x] = (x + y) % 2 ? b : a;
+
+    Canvas same(8, 8);
+    Painter(same).pixelsSmooth(src.data(), 8, 8, 32, RectF{0, 0, 8, 8});
+    Canvas twice(16, 16);
+    Painter(twice).pixelsSmooth(src.data(), 8, 8, 32, RectF{0, 0, 16, 16});
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x) {
+            if (x < 8 && y < 8)
+                CHECK(same.pixel(x, y) == src[(size_t)y * 8 + x]);
+            CHECK(twice.pixel(x, y) == src[(size_t)(y / 2) * 8 + x / 2]);
+        }
+
+    // halving averages each 2x2 block, where nearest would keep one colour
+    Canvas half(4, 4);
+    Painter(half).pixelsSmooth(src.data(), 8, 8, 32, RectF{0, 0, 4, 4});
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x)
+            CHECK(half.pixel(x, y) == rgb(0x60, 0x80, 0xa0));
+
+    // an odd scale keeps the average too
+    Canvas odd(5, 5);
+    Painter(odd).pixelsSmooth(src.data(), 8, 8, 32, RectF{0, 0, 5, 5});
+    for (int y = 0; y < 5; ++y)
+        for (int x = 0; x < 5; ++x) {
+            auto c = odd.pixel(x, y);
+            CHECK(red(c) >= 0x40);
+            CHECK(red(c) <= 0x80);
+        }
+}
+
 TEST_CASE("painter fits and wraps text to a width")
 {
     Canvas c(10, 10);

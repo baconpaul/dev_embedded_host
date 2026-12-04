@@ -14,6 +14,7 @@
 
 #include "device.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -502,29 +503,115 @@ bool isHexColor(const std::string &s)
     return true;
 }
 
-Device makeHandheld(uint32_t screenWidth, uint32_t screenHeight)
+namespace
+{
+// where each part goes, in millimetres on the main panel; centres
+struct HandheldGeometry
+{
+    double width, height;
+    double screenX, screenY, screenW, screenH;
+    double dpadX, dpadY;
+    double faceX, faceY;
+    double stickLX, stickRX, stickY;
+    double selectX, startX, systemY;
+    double menuX, menuY;
+    double ledX, ledY;
+    double shoulderInset;
+    bool stickRings;
+};
+
+// D8: screen centred between a d-pad column and a face button column, sticks below them
+HandheldGeometry landscapeGeometry(double sw, double sh)
+{
+    HandheldGeometry g{};
+    g.width = sw + 72;
+    g.height = std::max(73.0, sh + 13);
+    // the right column keeps its distance from the right edge, everything stays centred on y
+    double dx = g.width - 152, dy = (g.height - 73) / 2;
+    g.screenX = g.width / 2;
+    g.screenY = 36 + dy;
+    g.screenW = sw;
+    g.screenH = sh;
+    g.dpadX = 17;
+    g.dpadY = 21 + dy;
+    g.faceX = 134 + dx;
+    g.faceY = 22 + dy;
+    g.stickLX = 20;
+    g.stickRX = 130 + dx;
+    g.stickY = 46 + dy;
+    g.selectX = 125.5 + dx;
+    g.startX = 135.5 + dx;
+    g.systemY = 65 + dy;
+    g.menuX = 25;
+    g.menuY = 65 + dy;
+    g.ledX = 12;
+    g.ledY = 65 + dy;
+    g.shoulderInset = 19;
+    g.stickRings = true;
+    return g;
+}
+
+// a portrait handheld: screen on top, d-pad and face buttons under it, sticks at the bottom
+HandheldGeometry verticalGeometry(double sw, double sh)
+{
+    HandheldGeometry g{};
+    g.width = std::max(90.0, sw + 12);
+    g.screenX = g.width / 2;
+    g.screenY = 8 + sh / 2;
+    g.screenW = sw;
+    g.screenH = sh;
+    double top = 8 + sh + 8;
+    g.height = top + 52;
+    g.dpadX = 18;
+    g.dpadY = top + 12;
+    g.faceX = g.width - 18;
+    g.faceY = top + 12;
+    g.menuX = g.width / 2;
+    g.menuY = top + 5;
+    g.selectX = g.width / 2 - 7;
+    g.startX = g.width / 2 + 7;
+    g.systemY = top + 20;
+    g.stickLX = 21;
+    g.stickRX = g.width - 21;
+    g.stickY = top + 38;
+    g.ledX = g.width / 2;
+    g.ledY = top + 38;
+    g.shoulderInset = 15;
+    g.stickRings = false;
+    return g;
+}
+} // namespace
+
+Device makeHandheld(uint32_t screenWidth, uint32_t screenHeight, HandheldForm form)
 {
     using namespace ids;
+    bool vertical = form == HandheldForm::Vertical;
+    double mmPerPixel = std::min(kScreenBoxWidthMm / std::max(1u, screenWidth),
+                                 kScreenBoxHeightMm / std::max(1u, screenHeight));
+    double sw = screenWidth * mmPerPixel, sh = screenHeight * mmPerPixel;
+    auto g = vertical ? verticalGeometry(sw, sh) : landscapeGeometry(sw, sh);
+
     Device d;
     d.info.id = kDevice;
     d.info.flags = CLAP_EMBEDDED_HARDWARE_DEVICE_HOST;
     copyName(d.info.vendor, "Dev Embedded Host");
-    copyName(d.info.product, "Emu Handheld");
-    copyName(d.info.model_id, "org.example.dev-embedded-host.handheld");
+    copyName(d.info.product, vertical ? "Emu Handheld Vertical" : "Emu Handheld");
+    copyName(d.info.model_id, vertical ? "org.example.dev-embedded-host.handheld-vertical"
+                                       : "org.example.dev-embedded-host.handheld");
     copyName(d.info.chip, "");
     copyName(d.info.serial, "");
     copyName(d.info.hardware_revision, "2");
     copyName(d.info.firmware_version, "0.2.0");
-    d.housingColor = kDefaultHousingColor;
+    d.housingColor = vertical ? kDefaultVerticalHousingColor : kDefaultHousingColor;
+    d.translucentHousing = vertical;
 
-    // a wide handheld with a 4:3 screen filling most of its height
     clap_embedded_hardware_panel_info_t main{};
     main.id = kPanelMain;
     main.device_id = kDevice;
     main.face = CLAP_EMBEDDED_HARDWARE_FACE_FRONT;
     copyName(main.name, "Main");
-    main.width_mm = 152;
-    main.height_mm = 73;
+    main.width_mm = g.width;
+    main.height_mm = g.height;
     d.panels.push_back(main);
 
     // the top edge seen from above, front towards the viewer, of a case 20 mm deep
@@ -533,7 +620,7 @@ Device makeHandheld(uint32_t screenWidth, uint32_t screenHeight)
     shoulders.device_id = kDevice;
     shoulders.face = CLAP_EMBEDDED_HARDWARE_FACE_TOP;
     copyName(shoulders.name, "Shoulders");
-    shoulders.width_mm = 152;
+    shoulders.width_mm = g.width;
     shoulders.height_mm = 20;
     d.panels.push_back(shoulders);
 
@@ -545,59 +632,67 @@ Device makeHandheld(uint32_t screenWidth, uint32_t screenHeight)
         e.cap_color = dpadCap;
         els.push_back(e);
     };
-    dpad(kDpadUp, CLAP_EMBEDDED_HARDWARE_INPUT_DPAD_UP, 17, 14, 6.5, 7.5);
-    dpad(kDpadDown, CLAP_EMBEDDED_HARDWARE_INPUT_DPAD_DOWN, 17, 28, 6.5, 7.5);
-    dpad(kDpadLeft, CLAP_EMBEDDED_HARDWARE_INPUT_DPAD_LEFT, 10, 21, 7.5, 6.5);
-    dpad(kDpadRight, CLAP_EMBEDDED_HARDWARE_INPUT_DPAD_RIGHT, 24, 21, 7.5, 6.5);
+    dpad(kDpadUp, CLAP_EMBEDDED_HARDWARE_INPUT_DPAD_UP, g.dpadX, g.dpadY - 7, 6.5, 7.5);
+    dpad(kDpadDown, CLAP_EMBEDDED_HARDWARE_INPUT_DPAD_DOWN, g.dpadX, g.dpadY + 7, 6.5, 7.5);
+    dpad(kDpadLeft, CLAP_EMBEDDED_HARDWARE_INPUT_DPAD_LEFT, g.dpadX - 7, g.dpadY, 7.5, 6.5);
+    dpad(kDpadRight, CLAP_EMBEDDED_HARDWARE_INPUT_DPAD_RIGHT, g.dpadX + 7, g.dpadY, 7.5, 6.5);
 
     // nintendo positions: B south, A east, Y west, X north
-    auto face = [&](clap_id id, uint32_t role, double x, double y, const char *label) {
+    auto face = [&](clap_id id, uint32_t role, double x, double y, const char *label,
+                    clap_color_t colour) {
         auto e = button(id, kPanelMain, role, {x, y, 7.5, 7.5, kRound}, label,
                         CLAP_EMBEDDED_HARDWARE_LABEL_ON);
         e.cap_color = capBlack;
-        e.label_color = capWhite;
+        e.label_color = vertical ? colour : capWhite;
         els.push_back(e);
     };
-    face(kFaceSouth, CLAP_EMBEDDED_HARDWARE_INPUT_FACE_SOUTH, 134, 29.5, "B");
-    face(kFaceEast, CLAP_EMBEDDED_HARDWARE_INPUT_FACE_EAST, 141.5, 22, "A");
-    face(kFaceWest, CLAP_EMBEDDED_HARDWARE_INPUT_FACE_WEST, 126.5, 22, "Y");
-    face(kFaceNorth, CLAP_EMBEDDED_HARDWARE_INPUT_FACE_NORTH, 134, 14.5, "X");
+    face(kFaceSouth, CLAP_EMBEDDED_HARDWARE_INPUT_FACE_SOUTH, g.faceX, g.faceY + 7.5, "B",
+         rgbColor(236, 210, 72));
+    face(kFaceEast, CLAP_EMBEDDED_HARDWARE_INPUT_FACE_EAST, g.faceX + 7.5, g.faceY, "A",
+         rgbColor(244, 96, 92));
+    face(kFaceWest, CLAP_EMBEDDED_HARDWARE_INPUT_FACE_WEST, g.faceX - 7.5, g.faceY, "Y",
+         rgbColor(112, 208, 104));
+    face(kFaceNorth, CLAP_EMBEDDED_HARDWARE_INPUT_FACE_NORTH, g.faceX, g.faceY - 7.5, "X",
+         rgbColor(92, 152, 255));
 
-    // a thumb stick under the d-pad and under the face buttons, each with a click and a lit ring
+    // a thumb stick under the d-pad and under the face buttons, each with a click and maybe a lit
+    // ring
     auto stick = [&](clap_id id, clap_id click, clap_id ring, uint32_t role, uint32_t clickRole,
                      uint32_t ringRole, double x) {
         auto s = makeElement(id, kPanelMain, CLAP_EMBEDDED_HARDWARE_KIND_STICK, role,
-                             {x, 46, 14, 14, kRound});
+                             {x, g.stickY, 14, 14, kRound});
         s.flags = CLAP_EMBEDDED_HARDWARE_FLAG_PUSHABLE;
         s.cap_color = rgbColor(30, 31, 35);
         els.push_back(s);
-        auto c = button(click, kPanelMain, clickRole, {x, 46, 14, 14, kRound});
+        auto c = button(click, kPanelMain, clickRole, {x, g.stickY, 14, 14, kRound});
         c.parent_id = id;
         els.push_back(c);
+        if (!g.stickRings)
+            return;
         auto r = makeElement(ring, kPanelMain, CLAP_EMBEDDED_HARDWARE_KIND_LED_RING, ringRole,
-                             {x, 46, 20, 20, kRound});
+                             {x, g.stickY, 20, 20, kRound});
         r.parent_id = id;
         els.push_back(r);
     };
     stick(kStickL, kStickLClick, kStickLRing, CLAP_EMBEDDED_HARDWARE_INPUT_STICK_L,
           CLAP_EMBEDDED_HARDWARE_INPUT_STICK_L_CLICK, CLAP_EMBEDDED_HARDWARE_OUTPUT_LED_STICK_L,
-          20);
+          g.stickLX);
     stick(kStickR, kStickRClick, kStickRRing, CLAP_EMBEDDED_HARDWARE_INPUT_STICK_R,
           CLAP_EMBEDDED_HARDWARE_INPUT_STICK_R_CLICK, CLAP_EMBEDDED_HARDWARE_OUTPUT_LED_STICK_R,
-          130);
+          g.stickRX);
 
     auto system = [&](clap_id id, uint32_t role, double x, const char *label) {
-        auto e = button(id, kPanelMain, role, {x, 65, 8.5, 5, kRect}, label,
+        auto e = button(id, kPanelMain, role, {x, g.systemY, 8.5, 5, kRect}, label,
                         CLAP_EMBEDDED_HARDWARE_LABEL_ON);
         e.cap_color = capBlack;
         e.label_color = rgbColor(150, 152, 160);
         els.push_back(e);
     };
-    system(kSelect, CLAP_EMBEDDED_HARDWARE_INPUT_SELECT, 125.5, "SE");
-    system(kStart, CLAP_EMBEDDED_HARDWARE_INPUT_START, 135.5, "ST");
+    system(kSelect, CLAP_EMBEDDED_HARDWARE_INPUT_SELECT, g.selectX, "SE");
+    system(kStart, CLAP_EMBEDDED_HARDWARE_INPUT_START, g.startX, "ST");
     {
         auto e = button(kMenu, kPanelMain, CLAP_EMBEDDED_HARDWARE_INPUT_MENU,
-                        {25, 65, 6.5, 6.5, kRound}, "M", CLAP_EMBEDDED_HARDWARE_LABEL_ON);
+                        {g.menuX, g.menuY, 6.5, 6.5, kRound}, "M", CLAP_EMBEDDED_HARDWARE_LABEL_ON);
         e.flags |= CLAP_EMBEDDED_HARDWARE_FLAG_HOST_SHARED;
         e.cap_color = capBlack;
         e.label_color = rgbColor(150, 152, 160);
@@ -614,15 +709,18 @@ Device makeHandheld(uint32_t screenWidth, uint32_t screenHeight)
         els.push_back(e);
     };
     const clap_color_t bumper = rgbColor(40, 41, 46), trigger = rgbColor(30, 31, 35);
-    shoulder(kL1, CLAP_EMBEDDED_HARDWARE_INPUT_L1, 19, 14.5, "L1", bumper);
-    shoulder(kR1, CLAP_EMBEDDED_HARDWARE_INPUT_R1, 133, 14.5, "R1", bumper);
-    shoulder(kL2, CLAP_EMBEDDED_HARDWARE_INPUT_L2, 19, 5.5, "L2", trigger);
-    shoulder(kR2, CLAP_EMBEDDED_HARDWARE_INPUT_R2, 133, 5.5, "R2", trigger);
+    double sl = g.shoulderInset, sr = g.width - g.shoulderInset;
+    shoulder(kL1, CLAP_EMBEDDED_HARDWARE_INPUT_L1, sl, 14.5, "L1", bumper);
+    shoulder(kR1, CLAP_EMBEDDED_HARDWARE_INPUT_R1, sr, 14.5, "R1", bumper);
+    shoulder(kL2, CLAP_EMBEDDED_HARDWARE_INPUT_L2, sl, 5.5, "L2", trigger);
+    shoulder(kR2, CLAP_EMBEDDED_HARDWARE_INPUT_R2, sr, 5.5, "R2", trigger);
 
     els.push_back(makeElement(kStatusLed, kPanelMain, CLAP_EMBEDDED_HARDWARE_KIND_LED,
-                              CLAP_EMBEDDED_HARDWARE_OUTPUT_LED_STATUS, {12, 65, 2, 2, kRound}));
+                              CLAP_EMBEDDED_HARDWARE_OUTPUT_LED_STATUS,
+                              {g.ledX, g.ledY, 2, 2, kRound}));
     els.push_back(makeElement(kScreen, kPanelMain, CLAP_EMBEDDED_HARDWARE_KIND_DISPLAY,
-                              CLAP_EMBEDDED_HARDWARE_OUTPUT_SCREEN, {76, 36, 80, 60, kRect}));
+                              CLAP_EMBEDDED_HARDWARE_OUTPUT_SCREEN,
+                              {g.screenX, g.screenY, g.screenW, g.screenH, kRect}));
     {
         // inside the case, so nowhere to place it
         auto rumble = makeElement(kRumble, kPanelMain, CLAP_EMBEDDED_HARDWARE_KIND_RUMBLE,
@@ -644,6 +742,8 @@ Device makeHandheld(uint32_t screenWidth, uint32_t screenHeight)
     };
     // one rgb light behind each ring, so the whole ring is one colour
     for (auto id : {kStickLRing, kStickRRing}) {
+        if (d.elementIndex(id) < 0)
+            continue;
         auto &ring = light(id, 1);
         ring.arc_start_deg = 0;
         ring.arc_sweep_deg = fullRingSweep(ring.pixel_count);

@@ -108,12 +108,23 @@ if(TARGET dev_embedded_host AND TARGET saw_filter)
         COMMAND ${expect}
             "handheld: " "screen 640x480, the plugin draws the screen" "closed cleanly"
             -- $<TARGET_FILE:dev_embedded_host> ${views} --embeddedgui ${saw_filter_path})
+    # a plugin on the portrait handheld, which has no stick lights, at another resolution
+    add_test(NAME saw_filter_embeddedgui_vertical
+        COMMAND ${expect}
+            "handheld: " "screen 320x240 at " "the plugin draws the screen" "closed cleanly"
+            -- $<TARGET_FILE:dev_embedded_host> ${views} --embeddedgui --vertical-handheld
+            --resolution 320x240 ${saw_filter_path})
+    add_test(NAME saw_filter_validate_vertical
+        COMMAND ${expect} "PASS  opt in" "PASS  display render" ", 0 fail"
+            -- $<TARGET_FILE:dev_embedded_host> --validate --vertical-handheld
+            --resolution 800x480 ${saw_filter_path})
     add_test(NAME saw_filter_params
         COMMAND ${expect} "params: 4 in 0 modules" "closed cleanly"
             -- $<TARGET_FILE:dev_embedded_host> ${views} --params ${saw_filter_path})
     set_tests_properties(saw_filter_print saw_filter_validate saw_filter_clapgui
         saw_filter_remotecontrols saw_filter_clapgui_remotecontrols saw_filter_all
-        saw_filter_embeddedgui saw_filter_params
+        saw_filter_embeddedgui saw_filter_params saw_filter_embeddedgui_vertical
+        saw_filter_validate_vertical
         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 endif()
 

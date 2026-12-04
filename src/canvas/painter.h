@@ -79,6 +79,13 @@ class Painter
     {
         pixels(src.data(), src.width(), src.height(), src.strideBytes(), dst);
     }
+    // each device pixel averages the source it covers, so any scale keeps the detail; whole
+    // number scales are copied as pixels does
+    void pixelsSmooth(const uint32_t *src, int w, int h, int strideBytes, const RectF &dst);
+    void pixelsSmooth(const Canvas &src, const RectF &dst)
+    {
+        pixelsSmooth(src.data(), src.width(), src.height(), src.strideBytes(), dst);
+    }
 
     // size is the em size; returns the x after the text
     double text(double x, double baseline, std::string_view s, Color c, double size);

@@ -65,7 +65,9 @@ class QuitListener : public embedded::EmbeddedHost::Listener
 
 embedded::Device deviceFor(const Options &o)
 {
-    auto d = embedded::makeHandheld(o.screenWidth, o.screenHeight);
+    auto d = embedded::makeHandheld(o.screenWidth, o.screenHeight,
+                                    o.verticalHandheld ? embedded::HandheldForm::Vertical
+                                                       : embedded::HandheldForm::Landscape);
     if (!o.housingColor.empty())
         d.housingColor = o.housingColor;
     return d;
@@ -303,8 +305,12 @@ int runViews(const Options &o, const NativeServices &services)
             return fail(err);
         handheldOpen = true;
         auto &l = handheld->layout();
-        std::printf("handheld: %dx%d, screen %dx%d, %s\n", l.width, l.height, l.screen.w,
-                    l.screen.h, handheldScreenName(handheld->model().screen));
+        std::string zoom = l.screen.w != l.screenPixelWidth
+                               ? " at " + std::to_string((int)std::lround(l.zoom * 100)) + "%"
+                               : "";
+        std::printf("handheld: %dx%d, screen %dx%d%s, %s\n", l.width, l.height, l.screenPixelWidth,
+                    l.screenPixelHeight, zoom.c_str(),
+                    handheldScreenName(handheld->model().screen));
     }
     if (o.presets) {
         auto *factory = presets::discoveryFactory(session.library()->entry());

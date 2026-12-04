@@ -108,6 +108,8 @@ struct Device
     std::vector<Details> details;
     // "#rrggbb"
     std::string housingColor;
+    // drawn see-through, the inside showing faintly
+    bool translucentHousing{false};
 
     // -1 when unknown
     int elementIndex(clap_id id) const;
@@ -127,9 +129,23 @@ struct Device
     const clap_embedded_hardware_detail_display_t *display(size_t index) const;
 };
 
-// D8: "Dev Embedded Host / Emu Handheld"; only 640x480 for now
-Device makeHandheld(uint32_t screenWidth = 640, uint32_t screenHeight = 480);
+enum class HandheldForm
+{
+    Landscape,
+    Vertical
+};
+
+// the screen fills this much of the case whatever its pixels, keeping its aspect
+constexpr double kScreenBoxWidthMm = 80;
+constexpr double kScreenBoxHeightMm = 60;
+constexpr uint32_t kMinScreenSide = 128;
+constexpr uint32_t kMaxScreenSide = 4096;
+
+// D8: "Dev Embedded Host / Emu Handheld", or its portrait sibling without stick lights
+Device makeHandheld(uint32_t screenWidth = 640, uint32_t screenHeight = 480,
+                    HandheldForm form = HandheldForm::Landscape);
 constexpr const char *kDefaultHousingColor = "#1e1f23";
+constexpr const char *kDefaultVerticalHousingColor = "#2aa59b";
 
 // "#rrggbb", case insensitive
 bool isHexColor(const std::string &s);

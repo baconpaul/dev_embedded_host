@@ -255,6 +255,77 @@ void Painter::pixels(const uint32_t *src, int w, int h, int strideBytes, const R
     }
 }
 
+namespace
+{
+struct Tap
+{
+    int index;
+    float weight;
+};
+
+// the source pixels each destination pixel from..to-1 covers, and how much of each
+void coverage(int srcSize, int dstSize, int dstOrigin, int from, int to, std::vector<int> &start,
+              std::vector<Tap> &taps)
+{
+    start.clear();
+    taps.clear();
+    double step = (double)srcSize / dstSize;
+    for (int i = from; i < to; ++i) {
+        start.push_back((int)taps.size());
+        double s0 = (i - dstOrigin) * step, s1 = s0 + step;
+        int first = std::max(0, (int)std::floor(s0));
+        int last = std::min(srcSize - 1, (int)std::ceil(s1) - 1);
+        for (int k = first; k <= last; ++k) {
+            double cover = std::min(s1, k + 1.0) - std::max(s0, (double)k);
+            if (cover > 0)
+                taps.push_back({k, (float)(cover / step)});
+        }
+    }
+    start.push_back((int)taps.size());
+}
+} // namespace
+
+void Painter::pixelsSmooth(const uint32_t *src, int w, int h, int strideBytes, const RectF &dst)
+{
+    if (!src || w <= 0 || h <= 0 || dst.empty())
+        return;
+    auto d = toDevice(dst);
+    if (d.w % w == 0 && d.h % h == 0) {
+        pixels(src, w, h, strideBytes, dst);
+        return;
+    }
+    auto a = d.intersect(c_.clip());
+    if (a.empty())
+        return;
+    std::vector<int> colStart, rowStart;
+    std::vector<Tap> cols, rows;
+    coverage(w, d.w, d.x, a.x, a.right(), colStart, cols);
+    coverage(h, d.h, d.y, a.y, a.bottom(), rowStart, rows);
+    int stride = strideBytes / 4;
+    for (int y = a.y; y < a.bottom(); ++y) {
+        auto *p = c_.row(y);
+        int ry = y - a.y;
+        for (int x = a.x; x < a.right(); ++x) {
+            int cx = x - a.x;
+            float r = 0, g = 0, b = 0;
+            for (int i = rowStart[(size_t)ry]; i < rowStart[(size_t)ry + 1]; ++i) {
+                auto *s = src + (size_t)rows[(size_t)i].index * (size_t)stride;
+                float wy = rows[(size_t)i].weight;
+                for (int j = colStart[(size_t)cx]; j < colStart[(size_t)cx + 1]; ++j) {
+                    Color c = s[cols[(size_t)j].index];
+                    float wt = wy * cols[(size_t)j].weight;
+                    r += wt * red(c);
+                    g += wt * green(c);
+                    b += wt * blue(c);
+                }
+            }
+            p[x] = rgb((uint32_t)std::lround(std::min(r, 255.f)),
+                       (uint32_t)std::lround(std::min(g, 255.f)),
+                       (uint32_t)std::lround(std::min(b, 255.f)));
+        }
+    }
+}
+
 double Painter::text(double x, double baseline, std::string_view s, Color c, double size)
 {
     auto &font = Font::ui();

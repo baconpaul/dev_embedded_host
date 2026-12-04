@@ -16,6 +16,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <set>
 #include <vector>
 
@@ -92,6 +93,111 @@ TEST_CASE("handheld layout: the screen is 1:1 and the case fits around it")
         bool inside = r.intersect(l.caseRect).w == r.w || r.intersect(l.topStrip).w == r.w;
         CHECK(inside);
     }
+}
+
+TEST_CASE("handheld layout: resolution sets the screen's pixels, not the window's size")
+{
+    auto base = handheldLayout(embedded::makeHandheld());
+    auto small = handheldLayout(embedded::makeHandheld(320, 240));
+    auto big = handheldLayout(embedded::makeHandheld(1024, 768));
+    // the same 4:3 case, so the same window, with the screen scaled into it
+    for (auto *l : {&small, &big}) {
+        CHECK(l->width == base.width);
+        CHECK(l->height == base.height);
+        CHECK(l->screen.x == base.screen.x);
+        CHECK(l->screen.w == base.screen.w);
+        CHECK(l->screen.h == base.screen.h);
+    }
+    CHECK(small.screenPixelWidth == 320);
+    CHECK(small.zoom == 2.0);
+    CHECK(big.screenPixelWidth == 1024);
+    CHECK(big.screenPixelHeight == 768);
+    CHECK(big.zoom == 0.625);
+
+    // a wider screen widens the screen's rect in the same case
+    auto wide = handheldLayout(embedded::makeHandheld(1280, 720));
+    CHECK(wide.width == base.width);
+    CHECK(wide.screen.w == 640);
+    CHECK(wide.screen.h == 360);
+
+    // the menu is laid out in the screen's pixels and hit at zoom
+    auto m = big.menuItemOnScreen(1);
+    auto hit = big.menuItem(1);
+    CHECK(hit.x == big.screen.x + (int)std::lround(m.x * 0.625));
+    CHECK(hit.w == (int)std::lround(m.w * 0.625));
+    CHECK(m.right() <= big.screenPixelWidth);
+    auto narrow = handheldLayout(embedded::makeHandheld(160, 480));
+    CHECK(narrow.menuItemOnScreen(0).w <= 120);
+}
+
+TEST_CASE("handheld layout: the vertical form puts the controls under the screen")
+{
+    auto d = embedded::makeHandheld(640, 480, embedded::HandheldForm::Vertical);
+    auto l = handheldLayout(d);
+    CHECK(l.height > l.width);
+    CHECK(l.width <= kHandheldMaxWidth);
+    CHECK(l.height <= kHandheldMaxHeight);
+    CHECK(l.screenPixelWidth == 640);
+    CHECK(l.narrowFooter);
+    for (auto id : {ids::kDpadUp, ids::kFaceNorth, ids::kMenu, ids::kStickL, ids::kStickR})
+        CHECK(l.elements[(size_t)d.elementIndex(id)].y >= l.screen.bottom());
+    CHECK(l.elements[(size_t)d.elementIndex(ids::kDpadLeft)].right() <
+          l.elements[(size_t)d.elementIndex(ids::kFaceWest)].x);
+    for (size_t i = 0; i < d.elements.size(); ++i) {
+        auto &r = l.elements[i];
+        if (r.empty())
+            continue;
+        INFO("element " << d.elements[i].id);
+        bool inside = r.intersect(l.caseRect).w == r.w || r.intersect(l.topStrip).w == r.w;
+        CHECK(inside);
+        auto want = d.elements[i].parent_id == CLAP_INVALID_ID
+                        ? (int)i
+                        : d.elementIndex(d.elements[i].parent_id);
+        CHECK(l.elementAt(d, r.x + r.w / 2, r.y + r.h / 2) == want);
+    }
+    auto footer = handheldFooter(true);
+    for (auto *k : {"arrow keys: d-pad", "keys X Z S A: buttons A B X Y", "Esc: MENU", "F5",
+                    "T F G H", "I J K L"})
+        CHECK(footer.find(k) != std::string::npos);
+}
+
+TEST_CASE("handheld render: a scaled screen shows the whole frame")
+{
+    auto d = embedded::makeHandheld(1280, 720);
+    HandheldModel m(d);
+    auto l = handheldLayout(d);
+    REQUIRE(l.zoom == 0.5);
+    std::vector<uint32_t> frame(1280 * 720);
+    for (int y = 0; y < 720; ++y)
+        for (int x = 0; x < 1280; ++x)
+            frame[(size_t)y * 1280 + x] = x < 640 ? 0xff0000u : 0x0000ffu;
+    m.screen = HandheldScreen::Frame;
+    m.frame = frame.data();
+    m.frameWidth = 1280;
+    m.frameHeight = 720;
+    Canvas c(l.width, l.height);
+    renderHandheld(c, m, l);
+    auto s = l.screen;
+    CHECK(share(c, Rect{s.x + 4, s.y + 4, s.w / 2 - 8, s.h - 8}, 0xff0000u) > 0.99);
+    CHECK(share(c, Rect{s.x + s.w / 2 + 4, s.y + 4, s.w / 2 - 8, s.h - 8}, 0x0000ffu) > 0.99);
+}
+
+TEST_CASE("handheld render: the vertical form's clear case differs from a solid one")
+{
+    auto clear = embedded::makeHandheld(320, 240, embedded::HandheldForm::Vertical);
+    auto solid = clear;
+    solid.translucentHousing = false;
+    HandheldModel mc(clear), ms(solid);
+    auto l = handheldLayout(clear);
+    Canvas a(l.width, l.height), b(l.width, l.height);
+    renderHandheld(a, mc, l);
+    renderHandheld(b, ms, l);
+    // the board and screws show through between the controls
+    long differ = 0;
+    for (int y = l.caseRect.y; y < l.caseRect.bottom(); ++y)
+        for (int x = l.caseRect.x; x < l.caseRect.right(); ++x)
+            differ += a.pixel(x, y) != b.pixel(x, y);
+    CHECK(differ > (long)l.caseRect.w * l.caseRect.h / 4);
 }
 
 TEST_CASE("handheld layout: each element's centre hits it")
@@ -178,8 +284,9 @@ TEST_CASE("handheld keys follow D8")
         CHECK(k.dy == r.dy);
     }
     auto footer = handheldFooter();
-    for (auto *s : {"arrows", "X Z S A", "Return START", "R-Shift SELECT", "Esc MENU", "Q W", "F5",
-                    "T F G H", "I J K L", "1 2"})
+    for (auto *s : {"arrow keys: d-pad", "keys X Z S A: buttons A B X Y", "Return: START",
+                    "Right Shift: SELECT", "Esc: MENU", "Q W: L1 R1", "F5", "T F G H", "I J K L",
+                    "1 2: L2 R2"})
         CHECK(footer.find(s) != std::string::npos);
 }
 

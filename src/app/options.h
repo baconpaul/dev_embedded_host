@@ -55,6 +55,7 @@ struct Options
 
     uint32_t screenWidth{640};
     uint32_t screenHeight{480};
+    bool verticalHandheld{false};
     // "#rrggbb", empty for the device's own
     std::string housingColor;
 

@@ -324,7 +324,10 @@ void drawScreen(Canvas &c, const HandheldModel &m)
 {
     auto s = c.bounds();
     c.fill(kScreenOff);
+    // the firmware's text is half size on a small screen
+    int big = s.w >= 480 ? 2 : 1;
     auto centred = [&](int line, const std::string &text, Color col, int scale) {
+        scale = std::min(scale, big);
         int lh = Canvas::lineHeight(scale) + 8;
         c.text(Rect{s.x, (s.y + s.h / 2) + line * lh - lh / 2, s.w, lh}, text, col, scale);
     };
@@ -343,9 +346,9 @@ void drawScreen(Canvas &c, const HandheldModel &m)
         break;
     case HandheldScreen::Text: {
         c.fill(kBlack);
-        int lh = Canvas::lineHeight(2);
+        int lh = Canvas::lineHeight(big);
         for (size_t i = 0; i < m.textLines.size(); ++i)
-            c.text(0, (int)i * lh, m.textLines[i], kText, 2);
+            c.text(0, (int)i * lh, m.textLines[i], kText, big);
         break;
     }
     case HandheldScreen::Idle:
@@ -365,10 +368,53 @@ void drawScreen(Canvas &c, const HandheldModel &m)
     }
 }
 
+// clear coloured plastic: the board, screws and the wells of the controls show through
+void drawTranslucentShell(Painter &p, const HandheldModel &m, const HandheldLayout &l,
+                          const RectF &body, double radius, int dx, int dy)
+{
+    double k = l.scale;
+    Color housing = m.housing;
+    Color inside = mix(housing, kBlack, 150);
+    p.fillRoundRectGradient(body, radius, mix(housing, kWhite, 50), mix(housing, kBlack, 40));
+
+    RectF board = body.inset(6 * k);
+    p.fillRoundRect(board, 3 * k, inside, 0.35);
+    p.strokeRoundRect(board, 3 * k, mix(housing, kWhite, 60), 1, 0.25);
+    auto &els = m.device->elements;
+    for (size_t i = 0; i < els.size(); ++i) {
+        if (l.elements[i].empty() || (int)i == l.screenIndex ||
+            els[i].panel_id != m.device->panels[0].id)
+            continue;
+        RectF r = shifted(l.elements[i], dx, dy);
+        if (els[i].kind == CLAP_EMBEDDED_HARDWARE_KIND_STICK)
+            p.fillCircle(r.cx(), r.cy(), r.w * 0.62, inside, 0.45);
+        else if (els[i].kind != CLAP_EMBEDDED_HARDWARE_KIND_BUTTON ||
+                 els[i].parent_id != CLAP_INVALID_ID || isDpad(els[i]))
+            continue;
+        else if (handheldIsRound(els[i]))
+            p.fillCircle(r.cx(), r.cy(), r.w / 2 + 1.2 * k, inside, 0.3);
+        else
+            p.fillRoundRect(r.inset(-1.2 * k), 1.5 * k, inside, 0.3);
+    }
+    for (double fx : {0.0, 1.0})
+        for (double fy : {0.0, 1.0}) {
+            double x = board.x + 2.5 * k + fx * (board.w - 5 * k);
+            double y = board.y + 2.5 * k + fy * (board.h - 5 * k);
+            p.fillCircle(x, y, 1.3 * k, inside, 0.7);
+            p.strokeCircle(x, y, 1.3 * k, mix(housing, kWhite, 90), 1, 0.4);
+        }
+
+    // light on the shell's top and down its edges
+    p.fillRoundRect(RectF{body.x + 2 * k, body.y + 1.5 * k, body.w - 4 * k, body.h * 0.12},
+                    radius * 0.8, kWhite, 0.07);
+    p.strokeRoundRect(body.inset(1.5), radius - 1.5, mix(housing, kWhite, 140), 1.5, 0.55);
+    p.strokeRoundRect(body, radius, mix(housing, kBlack, 120), 1.5);
+}
+
 void drawMenu(Canvas &c, const HandheldModel &m, const HandheldLayout &l)
 {
     dim(c, c.bounds(), 150);
-    auto local = [&](int i) { return shifted(l.menuItem(i), -l.screen.x, -l.screen.y); };
+    auto local = [&](int i) { return l.menuItemOnScreen(i); };
     auto first = local(0);
     auto last = local(kHandheldMenuItems - 1);
     Rect box{first.x - 16, first.y - 44, first.w + 32, last.bottom() - first.y + 44 + 34};
@@ -437,12 +483,16 @@ void renderHandheldCase(Painter &p, const HandheldModel &m, const HandheldLayout
         p.strokeRoundRect(strip, r, mix(housing, kWhite, 50), 1, 0.5);
     }
     RectF body = shifted(l.caseRect, dx, dy);
-    // round ended grips, as most of a handheld's height
-    double radius = std::min(body.h * 0.4, 30 * k);
+    // round ended grips as most of a wide handheld's height; a tall one has only round corners
+    double radius = body.h > body.w ? 7 * k : std::min(body.h * 0.4, 30 * k);
     p.softRoundRect(body.shifted(0, k), radius, 2 * k, kBlack, 0.7);
-    p.fillRoundRectGradient(body, radius, mix(housing, kWhite, 26), mix(housing, kBlack, 50));
-    p.strokeRoundRect(body.inset(1.5), radius - 1.5, mix(housing, kWhite, 70), 1.5, 0.5);
-    p.strokeRoundRect(body, radius, mix(housing, kBlack, 160), 1.5);
+    if (m.device->translucentHousing) {
+        drawTranslucentShell(p, m, l, body, radius, dx, dy);
+    } else {
+        p.fillRoundRectGradient(body, radius, mix(housing, kWhite, 26), mix(housing, kBlack, 50));
+        p.strokeRoundRect(body.inset(1.5), radius - 1.5, mix(housing, kWhite, 70), 1.5, 0.5);
+        p.strokeRoundRect(body, radius, mix(housing, kBlack, 160), 1.5);
+    }
 
     if (!l.screen.empty()) {
         RectF s = shifted(l.screen, dx, dy);
@@ -470,11 +520,11 @@ void renderHandheldParts(Painter &p, const HandheldModel &m, const HandheldLayou
     auto &els = m.device->elements;
 
     if (!l.screen.empty()) {
-        Canvas screen(l.screen.w, l.screen.h);
+        Canvas screen(l.screenPixelWidth, l.screenPixelHeight);
         drawScreen(screen, m);
         if (m.menuOpen)
             drawMenu(screen, m, l);
-        p.pixels(screen, shifted(l.screen, dx, dy));
+        p.pixelsSmooth(screen, shifted(l.screen, dx, dy));
     }
 
     drawDpad(p, m, l, dx, dy);
@@ -514,7 +564,7 @@ void renderHandheldParts(Painter &p, const HandheldModel &m, const HandheldLayou
             break;
         }
     }
-    auto footer = handheldFooter();
+    auto footer = handheldFooter(l.narrowFooter);
     size_t start = 0;
     for (int line = 0; start <= footer.size(); ++line) {
         auto nl = footer.find('\n', start);

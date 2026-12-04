@@ -28,6 +28,9 @@ namespace ids = embedded::ids;
 constexpr int kMargin = 16;
 constexpr int kStripGap = 6;
 constexpr int kFooterLines = 3;
+constexpr int kNarrowFooterLines = 10;
+// below this the footer's long lines do not fit
+constexpr int kNarrowFooterWidth = 820;
 // the top panel is seen at a slant, so drawn squashed
 constexpr double kTopFactor = 0.3;
 
@@ -36,16 +39,6 @@ bool isGraphicDisplay(const embedded::Device &d, size_t index)
     auto *dd = d.display(index);
     return dd && dd->display_kind == CLAP_EMBEDDED_HARDWARE_DISPLAY_GRAPHIC;
 }
-
-int centreX(const Rect &r)
-{
-    return r.x + r.w / 2;
-}
-
-int centreY(const Rect &r)
-{
-    return r.y + r.h / 2;
-}
 } // namespace
 
 bool handheldIsRound(const Element &e)
@@ -53,9 +46,12 @@ bool handheldIsRound(const Element &e)
     return e.shape == CLAP_EMBEDDED_HARDWARE_SHAPE_ROUND;
 }
 
-HandheldLayout handheldLayout(const embedded::Device &d)
+namespace
+{
+HandheldLayout layoutAt(const embedded::Device &d, double k)
 {
     HandheldLayout l;
+    l.scale = k;
     l.elements.assign(d.elements.size(), Rect{});
 
     const Element *screen = nullptr;
@@ -81,12 +77,12 @@ HandheldLayout handheldLayout(const embedded::Device &d)
     int sw = 0, sh = 0;
     if (screen) {
         auto *dd = d.display((size_t)l.screenIndex);
-        sw = (int)dd->width;
-        sh = (int)dd->height;
-        if (screen->width_mm > 0)
-            l.scale = sw / screen->width_mm;
+        l.screenPixelWidth = (int)dd->width;
+        l.screenPixelHeight = (int)dd->height;
+        sw = std::max(1, (int)std::lround(screen->width_mm * k));
+        sh = std::max(1, (int)std::lround(screen->height_mm * k));
+        l.zoom = l.screenPixelWidth ? (double)sw / l.screenPixelWidth : 1.0;
     }
-    double k = l.scale;
     auto px = [k](double mm) { return (int)std::lround(mm * k); };
     int caseW = px(W), caseH = px(H);
     int stripH = top ? px(top->height_mm * kTopFactor) : 0;
@@ -98,8 +94,10 @@ HandheldLayout handheldLayout(const embedded::Device &d)
     if (screen)
         l.screen = {kMargin + (int)std::lround(screen->x_mm * k - sw / 2.0),
                     caseY + (int)std::lround(screen->y_mm * k - sh / 2.0), sw, sh};
+    l.narrowFooter = caseW + 2 * kMargin < kNarrowFooterWidth;
     // clear of the case's shadow, which shakes with it
-    l.footer = {kMargin, l.caseRect.bottom() + 24, caseW, kFooterLines * kHandheldFooterLine};
+    l.footer = {kMargin, l.caseRect.bottom() + 24, caseW,
+                (l.narrowFooter ? kNarrowFooterLines : kFooterLines) * kHandheldFooterLine};
     l.width = caseW + 2 * kMargin;
     l.height = l.footer.bottom() + 10;
 
@@ -126,6 +124,26 @@ HandheldLayout handheldLayout(const embedded::Device &d)
         }
         l.elements[i] = {(int)std::lround(cx - w / 2.0), (int)std::lround(cy - h / 2.0), w, h};
     }
+    return l;
+}
+} // namespace
+
+HandheldLayout handheldLayout(const embedded::Device &d)
+{
+    auto fits = [](const HandheldLayout &l) {
+        return l.width <= kHandheldMaxWidth && l.height <= kHandheldMaxHeight;
+    };
+    auto l = layoutAt(d, kHandheldScale);
+    if (fits(l))
+        return l;
+    // the margins and footer stay the same size, so shrink what scales and check again
+    int fixedW = l.width - l.caseRect.w;
+    int fixedH = l.height - l.caseRect.h - l.topStrip.h;
+    double f = std::min((double)(kHandheldMaxWidth - fixedW) / l.caseRect.w,
+                        (double)(kHandheldMaxHeight - fixedH) / (l.caseRect.h + l.topStrip.h));
+    double k = kHandheldScale * std::clamp(f, 0.05, 1.0);
+    for (l = layoutAt(d, k); !fits(l) && k > 0.5; l = layoutAt(d, k))
+        k *= 0.98;
     return l;
 }
 
@@ -160,12 +178,19 @@ int HandheldLayout::elementAt(const embedded::Device &d, int x, int y) const
     return best;
 }
 
+Rect HandheldLayout::menuItemOnScreen(int index) const
+{
+    int w = std::min(300, screenPixelWidth - 40), h = 34, gap = 6;
+    int total = kHandheldMenuItems * h + (kHandheldMenuItems - 1) * gap;
+    int top = screenPixelHeight / 2 - total / 2 + 10;
+    return {screenPixelWidth / 2 - w / 2, top + index * (h + gap), w, h};
+}
+
 Rect HandheldLayout::menuItem(int index) const
 {
-    int w = 300, h = 34, gap = 6;
-    int total = kHandheldMenuItems * h + (kHandheldMenuItems - 1) * gap;
-    int top = centreY(screen) - total / 2 + 10;
-    return {centreX(screen) - w / 2, top + index * (h + gap), w, h};
+    auto r = menuItemOnScreen(index);
+    auto at = [&](int v) { return (int)std::lround(v * zoom); };
+    return {screen.x + at(r.x), screen.y + at(r.y), at(r.w), at(r.h)};
 }
 
 const char *handheldMenuLabel(int index, bool suspended)
@@ -182,11 +207,23 @@ const char *handheldMenuLabel(int index, bool suspended)
     }
 }
 
-std::string handheldFooter()
+std::string handheldFooter(bool narrow)
 {
-    return "arrows d-pad   X Z S A: A B X Y   Return START   R-Shift SELECT   Esc MENU   "
-           "Q W: L1 R1   1 2: L2 R2   F5 suspend/wake\n"
-           "T F G H left stick, V clicks it   I J K L right stick, M clicks it\n"
+    if (narrow)
+        return "keyboard:\n"
+               "  arrow keys: d-pad\n"
+               "  keys X Z S A: buttons A B X Y\n"
+               "  Return: START   Right Shift: SELECT\n"
+               "  Esc: MENU   F5: suspend / wake\n"
+               "  Q W: L1 R1   1 2: L2 R2\n"
+               "  T F G H: left stick, V clicks it\n"
+               "  I J K L: right stick, M clicks it\n"
+               "mouse: click buttons, drag a stick,\n"
+               "  right-click clicks a stick";
+    return "keyboard:  arrow keys: d-pad   keys X Z S A: buttons A B X Y   Return: START   "
+           "Right Shift: SELECT   Esc: MENU   F5: suspend / wake\n"
+           "Q W: L1 R1   1 2: L2 R2   T F G H: left stick, V clicks it   "
+           "I J K L: right stick, M clicks it\n"
            "mouse: click buttons, drag a stick, right-click clicks a stick";
 }
 

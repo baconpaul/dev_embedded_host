@@ -108,16 +108,24 @@ TEST_CASE("list, print and validate do not open a default view")
 TEST_CASE("valued options accept a separate or an inline value")
 {
     auto o = ok({"--plugin-id", "org.surge-synth-team.six-sines", "--audio=null", "--sample-rate",
-                 "44100", "--block-size=512", "--midi-in", "Keystation", "--screen", "640x480",
+                 "44100", "--block-size=512", "--midi-in", "Keystation", "--resolution", "800x600",
                  "--run-for", "2.5", "p.clap"});
     REQUIRE(o.pluginId == "org.surge-synth-team.six-sines");
     REQUIRE(o.audio == Options::Audio::Null);
     REQUIRE(o.sampleRate == 44100.0);
     REQUIRE(o.blockSize == 512);
     REQUIRE(o.midiIn == "Keystation");
-    REQUIRE(o.screenWidth == 640);
-    REQUIRE(o.screenHeight == 480);
+    REQUIRE(o.screenWidth == 800);
+    REQUIRE(o.screenHeight == 600);
+    REQUIRE_FALSE(o.verticalHandheld);
     REQUIRE(o.runForSeconds == 2.5);
+    auto r = ok({"--resolution=320X240", "--vertical-handheld", "p.clap"});
+    REQUIRE(r.screenWidth == 320);
+    REQUIRE(r.screenHeight == 240);
+    REQUIRE(r.verticalHandheld);
+    auto d = ok({"p.clap"});
+    REQUIRE(d.screenWidth == 640);
+    REQUIRE(d.screenHeight == 480);
     REQUIRE(ok({"--midi-in", "none", "p.clap"}).midiIn == "none");
     REQUIRE(ok({"--audio", "native", "p.clap"}).audio == Options::Audio::Native);
 }
@@ -143,8 +151,12 @@ TEST_CASE("bad command lines are refused with a reason")
     fails({"--block-size", "0", "p.clap"});
     fails({"--block-size", "-5", "p.clap"});
     fails({"--block-size", "12a", "p.clap"});
-    fails({"--screen", "800x600", "p.clap"});
-    fails({"--screen", "big", "p.clap"});
+    fails({"--screen", "640x480", "p.clap"});
+    fails({"--resolution", "big", "p.clap"});
+    fails({"--resolution", "640x", "p.clap"});
+    fails({"--resolution", "100x480", "p.clap"});
+    fails({"--resolution", "640x5000", "p.clap"});
+    fails({"--vertical-handheld=yes", "p.clap"});
     fails({"--run-for", "0", "p.clap"});
     fails({"--run-for", "-1", "p.clap"});
     fails({"--list=yes", "p.clap"});

@@ -76,7 +76,8 @@ std::string usageText()
            "  --sample-rate <hz>     requested sample rate (default 48000)\n"
            "  --block-size <n>       requested block size (default 256)\n"
            "  --midi-in <name|index|none>  midi inputs to open (default: all)\n"
-           "  --screen <WxH>         handheld display size, only 640x480 for now\n"
+           "  --resolution <WxH>     the handheld's screen in pixels (default 640x480)\n"
+           "  --vertical-handheld    a portrait handheld, screen above the controls\n"
            "  --housing-color <#rrggbb>  the handheld's case colour\n"
            "  --run-for <seconds>    quit after this long\n"
            "  -h, --help             this text\n";
@@ -242,20 +243,29 @@ bool parseOptions(const std::vector<std::string> &args, Options &o, std::string 
                 err = "--midi-in needs a name, an index or none";
                 return false;
             }
-        } else if (a == "--screen") {
+        } else if (a == "--resolution") {
             std::string v;
             if (!takeValue(v))
                 return false;
             auto x = v.find_first_of("xX");
             if (x == std::string::npos || !parseUint(v.substr(0, x), o.screenWidth) ||
                 !parseUint(v.substr(x + 1), o.screenHeight)) {
-                err = "--screen must look like 640x480";
+                err = "--resolution must look like 640x480";
                 return false;
             }
-            if (o.screenWidth != 640 || o.screenHeight != 480) {
-                err = "--screen only supports 640x480 for now";
+            auto fits = [](uint32_t s) {
+                return s >= embedded::kMinScreenSide && s <= embedded::kMaxScreenSide;
+            };
+            if (!fits(o.screenWidth) || !fits(o.screenHeight)) {
+                err = "--resolution sides must be from " +
+                      std::to_string(embedded::kMinScreenSide) + " to " +
+                      std::to_string(embedded::kMaxScreenSide);
                 return false;
             }
+        } else if (a == "--vertical-handheld") {
+            if (!noValue())
+                return false;
+            o.verticalHandheld = true;
         } else if (a == "--housing-color") {
             if (!takeValue(o.housingColor))
                 return false;

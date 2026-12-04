@@ -57,7 +57,9 @@ pw-jack build/dev_embedded_host --embeddedgui build/saw_filter.clap      # Linux
 | `--audio native\|null` | audio output; null runs a timer with no device |
 | `--sample-rate <hz>`, `--block-size <n>` | requests, 48000 and 256 by default (JACK sets its own) |
 | `--midi-in <name\|index\|none>` | MIDI sources, all by default |
-| `--housing-color #rrggbb`, `--screen 640x480` | the handheld |
+| `--resolution WxH` | the handheld's screen in pixels, 640x480 by default; the case is drawn round it |
+| `--vertical-handheld` | a portrait handheld, screen above the controls, in clear teal |
+| `--housing-color #rrggbb` | the handheld's case colour |
 | `--run-for <s>` | quit after a while, for scripts |
 | `-h`, `--help` | the usage text |
 
@@ -92,6 +94,19 @@ Escape closes it; a click on an item picks it too. While it is open the host has
 panel's buttons and the plugin's outputs there lose focus.
 
 Each stick sits in a ring lit by one RGB light the plugin sets, so the whole ring is one colour.
+
+`--resolution` sets the screen's pixels and nothing else about the window: the screen keeps
+its aspect inside the same 80 x 60 mm of case, the case widens or deepens only for a
+different shape, and the plugin's frame is scaled into the screen with each pixel averaging
+what it covers. The case is drawn at 8 points a millimetre, which shows 640x480 at 1:1, or
+smaller when that would be bigger than 1440 x 900; the host prints the screen's scale, such
+as `screen 1024x768 at 63%`.
+
+`--vertical-handheld` is a portrait device in the style of an RG35XX Pro: the screen on
+top, the d-pad, MENU, SELECT, START and the face buttons under it, and the two sticks at
+the bottom. It has the same element ids as the wide one, but its sticks have no lights, so
+a plugin sees no LED_STICK_L or LED_STICK_R. Its case is clear teal with the board and
+screws showing through; `--housing-color` changes the tint.
 
 The plugin's displays are only drawn while the handheld is open, so the other views don't
 pay for a screen nobody sees.
