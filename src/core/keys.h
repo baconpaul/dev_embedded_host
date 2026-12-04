@@ -114,6 +114,8 @@ enum class MouseButton : uint8_t
 };
 
 const char *keyName(KeyCode k);
+// what the key types on a us layout, or 0 for a key that types nothing
+char keyChar(KeyCode k, bool shift);
 
 // a digit key's value, or -1
 inline int keyDigit(KeyCode k)

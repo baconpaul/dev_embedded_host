@@ -173,7 +173,8 @@ usage: dev_embedded_host [options] <path.clap>
   --embeddedgui          show the emulated handheld
   --remotecontrols       show the remote control pages
   --presets              show the preset browser
-  --all                  all four views
+  --params               show every param, by module, to inspect and edit
+  --all                  all five views
   --audio <native|null>  audio output, null runs a timer with no device
   --sample-rate <hz>     requested sample rate (default 48000)
   --block-size <n>       requested block size (default 256)
@@ -442,3 +443,27 @@ as it is; the choices are here.
   address, undefined or thread sanitizers, so a ThreadSanitizer run covers the audio
   thread handoffs without hand-written flags.
 
+## D16. The params view
+
+`--params` opens a fifth view, so `--all` opens five. It is laid out like the preset
+browser: every param on the left, folded by its `module` path (split on `/`, empty parts
+dropped), in the plugin's own order rather than sorted, since that order is usually the
+one the plugin means. Groups start closed; Open all and Close all fold the lot, and a
+group's fold survives a rescan. Hidden params are listed, dimmed.
+
+The panel on the right shows the selected param's id, range, default, value and flags,
+a slider across the whole range (stepped params snap, Shift drags fine, a double click
+resets) and a type-in. The type-in is offered when the plugin turns its own text for the
+current value back into a value, which is the only way to learn that `text_to_value`
+works short of a flag clap does not have. Text the plugin can't read leaves the field
+open with an error; out of range values are held to the range.
+
+The platforms deliver physical keys, not text, so the type-in maps keys through a US
+layout (`keyChar`). That covers numbers, units and names; anything else needs real text
+input from the platform, which no view has needed until now.
+
+The view follows the plugin's own edits: a `CLAP_EVENT_PARAM_GESTURE_BEGIN` from process
+or a main thread flush reaches observers as `paramGestureBegan`, and the view selects that
+param, opens its module and centres it when it was out of view. Host edits carry no
+gesture, so the view's own slider never triggers it, and a drag or type-in under way in
+the view is left alone. Gesture ends are not passed on; nothing needs them yet.

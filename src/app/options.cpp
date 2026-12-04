@@ -70,7 +70,8 @@ std::string usageText()
            "  --embeddedgui          show the emulated handheld\n"
            "  --remotecontrols       show the remote control pages\n"
            "  --presets              show the preset browser\n"
-           "  --all                  all four views\n"
+           "  --params               show every param, by module, to inspect and edit\n"
+           "  --all                  all five views\n"
            "  --audio <native|null>  audio output, null runs a timer with no device\n"
            "  --sample-rate <hz>     requested sample rate (default 48000)\n"
            "  --block-size <n>       requested block size (default 256)\n"
@@ -187,10 +188,15 @@ bool parseOptions(const std::vector<std::string> &args, Options &o, std::string 
                 return false;
             o.presets = true;
             viewFlag = a;
+        } else if (a == "--params") {
+            if (!noValue())
+                return false;
+            o.params = true;
+            viewFlag = a;
         } else if (a == "--all") {
             if (!noValue())
                 return false;
-            o.clapGui = o.embeddedGui = o.remoteControls = o.presets = true;
+            o.clapGui = o.embeddedGui = o.remoteControls = o.presets = o.params = true;
             viewFlag = a;
         } else if (a == "--plugin-id") {
             if (!takeValue(o.pluginId))
@@ -290,7 +296,7 @@ bool parseOptions(const std::vector<std::string> &args, Options &o, std::string 
         return false;
     }
     if (!o.list && !o.print && !o.printPresets && !o.clapGui && !o.embeddedGui &&
-        !o.remoteControls && !o.presets)
+        !o.remoteControls && !o.presets && !o.params)
         o.clapGui = true;
     return true;
 }

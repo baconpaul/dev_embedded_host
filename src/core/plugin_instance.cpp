@@ -604,6 +604,10 @@ bool PluginInstance::outputSink(void *ctx, const clap_event_header_t *ev)
         auto *p = reinterpret_cast<const clap_event_param_value_t *>(ev);
         return self->paramOut_.push({p->param_id, p->value});
     }
+    if (ev->space_id == CLAP_CORE_EVENT_SPACE_ID && ev->type == CLAP_EVENT_PARAM_GESTURE_BEGIN) {
+        auto *g = reinterpret_cast<const clap_event_param_gesture_t *>(ev);
+        return self->paramOut_.push({g->param_id, 0, true});
+    }
     if (ev->space_id == embedded::kSpaceId)
         return self->embedded_->audioOutput(ev);
     return true;
@@ -615,6 +619,10 @@ bool PluginInstance::mainFlushSink(void *ctx, const clap_event_header_t *ev)
     if (ev->space_id == CLAP_CORE_EVENT_SPACE_ID && ev->type == CLAP_EVENT_PARAM_VALUE) {
         auto *p = reinterpret_cast<const clap_event_param_value_t *>(ev);
         self->notify([&](Observer *o) { o->paramValueChanged(p->param_id, p->value); });
+    }
+    if (ev->space_id == CLAP_CORE_EVENT_SPACE_ID && ev->type == CLAP_EVENT_PARAM_GESTURE_BEGIN) {
+        auto *g = reinterpret_cast<const clap_event_param_gesture_t *>(ev);
+        self->notify([&](Observer *o) { o->paramGestureBegan(g->param_id); });
     }
     return true;
 }
@@ -631,8 +639,12 @@ void PluginInstance::idle()
         flushOnMain();
     }
     ParamChange pc;
-    while (paramOut_.pop(pc))
-        notify([&](Observer *o) { o->paramValueChanged(pc.id, pc.value); });
+    while (paramOut_.pop(pc)) {
+        if (pc.gestureBegin)
+            notify([&](Observer *o) { o->paramGestureBegan(pc.id); });
+        else
+            notify([&](Observer *o) { o->paramValueChanged(pc.id, pc.value); });
+    }
     embedded_->idle();
     if (auto dropped = droppedEvents_.load(); dropped != reportedDrops_) {
         std::fprintf(stderr, "[host] %u input events dropped, as the block's event list was full\n",

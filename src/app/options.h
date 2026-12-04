@@ -37,6 +37,7 @@ struct Options
     bool embeddedGui{false};
     bool remoteControls{false};
     bool presets{false};
+    bool params{false};
 
     enum class Audio
     {

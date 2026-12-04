@@ -27,6 +27,8 @@ namespace deh
 void printPluginList(const PluginLibrary &library, FILE *out);
 void printPluginReport(const PluginInstance &instance, FILE *out);
 void printPresetReport(const presets::Index &index, double seconds, FILE *out);
+// "stepped,auto" and the like, empty for none
+std::string paramFlags(clap_param_info_flags f);
 
 } // namespace deh
 

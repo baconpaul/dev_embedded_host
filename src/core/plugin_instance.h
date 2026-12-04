@@ -59,6 +59,8 @@ class PluginInstance
         virtual ~Observer() = default;
         // a value the plugin reported or the host sent it
         virtual void paramValueChanged(clap_id id, double value) {}
+        // the plugin began an edit of its own, from its gui or its hardware
+        virtual void paramGestureBegan(clap_id id) {}
         virtual void paramsRescanned(clap_param_rescan_flags flags) {}
         virtual void remoteControlsChanged() {}
         virtual void remoteControlsPageSuggested(clap_id pageId) {}
@@ -76,6 +78,8 @@ class PluginInstance
     {
         clap_id id{CLAP_INVALID_ID};
         double value{0};
+        // only the plugin's output carries gestures
+        bool gestureBegin{false};
     };
 
     explicit PluginInstance(MainLoop &loop, embedded::Device device = embedded::makeHandheld());

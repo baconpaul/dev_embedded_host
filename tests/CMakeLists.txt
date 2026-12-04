@@ -20,6 +20,7 @@ add_executable(deh_tests
     key_maps_test.cpp
     midi_test.cpp
     options_test.cpp
+    params_view_test.cpp
     plugin_instance_test.cpp
     presets_test.cpp
     poll_main_loop_test.cpp
@@ -60,7 +61,7 @@ if(TARGET dev_embedded_host AND TARGET saw_filter)
     endif()
     # loads the real bundle, so kept apart from deh_tests, which links the plugin's code
     add_executable(deh_host_tests remote_controls_host_test.cpp embedded_saw_filter_test.cpp
-        handheld_host_test.cpp)
+        handheld_host_test.cpp params_host_test.cpp)
     target_link_libraries(deh_host_tests PRIVATE deh-app deh-warnings Catch2::Catch2WithMain)
     target_compile_definitions(deh_host_tests PRIVATE DEH_SAW_FILTER_PATH="${saw_filter_path}")
     add_dependencies(deh_host_tests saw_filter)
@@ -100,15 +101,19 @@ if(TARGET dev_embedded_host AND TARGET saw_filter)
         COMMAND ${expect}
             "gui: ${saw_filter_gui_api} embedded" "remote controls: 1 pages"
             "handheld: " "the plugin draws the screen"
-            "presets: the plugin has no preset discovery factory" "closed cleanly"
+            "presets: the plugin has no preset discovery factory" "params: 4 in 0 modules"
+            "closed cleanly"
             -- $<TARGET_FILE:dev_embedded_host> ${views} --all ${saw_filter_path})
     add_test(NAME saw_filter_embeddedgui
         COMMAND ${expect}
             "handheld: " "screen 640x480, the plugin draws the screen" "closed cleanly"
             -- $<TARGET_FILE:dev_embedded_host> ${views} --embeddedgui ${saw_filter_path})
+    add_test(NAME saw_filter_params
+        COMMAND ${expect} "params: 4 in 0 modules" "closed cleanly"
+            -- $<TARGET_FILE:dev_embedded_host> ${views} --params ${saw_filter_path})
     set_tests_properties(saw_filter_print saw_filter_validate saw_filter_clapgui
         saw_filter_remotecontrols saw_filter_clapgui_remotecontrols saw_filter_all
-        saw_filter_embeddedgui
+        saw_filter_embeddedgui saw_filter_params
         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 endif()
 

@@ -17,6 +17,7 @@
 #include "clap_gui_view.h"
 #include "handheld_view.h"
 #include "options.h"
+#include "params_view.h"
 #include "preset_browser_view.h"
 #include "remote_controls_view.h"
 #include "report.h"
@@ -235,7 +236,9 @@ int runViews(const Options &o, const NativeServices &services)
     std::unique_ptr<RemoteControlsView> remote;
     std::unique_ptr<HandheldView> handheld;
     std::unique_ptr<PresetBrowserView> presetBrowser;
-    bool guiOpen = false, remoteOpen = false, handheldOpen = false, presetsOpen = false;
+    std::unique_ptr<ParamsView> paramsView;
+    bool guiOpen = false, remoteOpen = false, handheldOpen = false, presetsOpen = false,
+         paramsOpen = false;
     auto quit = [&] {
         if (quitting)
             return;
@@ -256,7 +259,7 @@ int runViews(const Options &o, const NativeServices &services)
     // a closed view stays allocated until the loop ends; the last one to close quits
     auto viewClosed = [&](bool &open) {
         open = false;
-        if (!guiOpen && !remoteOpen && !handheldOpen && !presetsOpen)
+        if (!guiOpen && !remoteOpen && !handheldOpen && !presetsOpen && !paramsOpen)
             quit();
     };
     auto fail = [&](const std::string &why) {
@@ -265,6 +268,7 @@ int runViews(const Options &o, const NativeServices &services)
         remote.reset();
         handheld.reset();
         presetBrowser.reset();
+        paramsView.reset();
         session.shutdown();
         return 1;
     };
@@ -317,6 +321,18 @@ int runViews(const Options &o, const NativeServices &services)
         else
             std::printf("presets: not scanned yet\n");
     }
+    if (o.params) {
+        paramsView = std::make_unique<ParamsView>(*platform, session.plugin(),
+                                                  [&] { viewClosed(paramsOpen); });
+        if (!paramsView->open(err))
+            return fail(err);
+        paramsOpen = true;
+        if (!session.plugin().params())
+            std::printf("params: the plugin has no params extension\n");
+        else
+            std::printf("params: %d in %d modules\n", paramsView->paramCount(),
+                        paramsView->moduleCount());
+    }
     std::fflush(stdout);
 
     if (o.runForSeconds > 0)
@@ -339,6 +355,7 @@ int runViews(const Options &o, const NativeServices &services)
     remote.reset();
     handheld.reset();
     presetBrowser.reset();
+    paramsView.reset();
     session.plugin().embedded().removeListener(&quitListener);
     // shutdown destroys the instance
     uint32_t midiMessages = session.plugin().midiReceived();

@@ -36,7 +36,7 @@ then. The installed-plugin tests look for Six Sines or Surge XT at each configur
 
 ```sh
 build/dev_embedded_host "~/Library/Audio/Plug-Ins/CLAP/Six Sines.clap"   # the plugin's gui
-build/dev_embedded_host --all build/saw_filter.clap                      # gui, remote controls, handheld, presets
+build/dev_embedded_host --all build/saw_filter.clap                      # gui, remote controls, handheld, presets, params
 build/dev_embedded_host --validate build/saw_filter.clap                 # embedded checks, exit 1 on failure
 pw-jack build/dev_embedded_host --embeddedgui build/saw_filter.clap      # Linux
 ```
@@ -47,7 +47,8 @@ pw-jack build/dev_embedded_host --embeddedgui build/saw_filter.clap      # Linux
 | `--remotecontrols` | the remote control pages, eight knobs a page |
 | `--embeddedgui` | the emulated handheld |
 | `--presets` | the preset browser |
-| `--all` | all four on one plugin instance |
+| `--params` | every param, folded by module, with a slider and type-in |
+| `--all` | all five on one plugin instance |
 | `--list` | list the plugins in the bundle |
 | `--print` | descriptor, extensions, ports, params, pages, embedded routing |
 | `--validate` | run the plugin against the embedded hardware extension headless, with the `--print` report first |
@@ -126,6 +127,22 @@ and `$XDG_CACHE_HOME/dev_embedded_host/presets` (or `~/.cache/...`) on Linux, an
 browser opens from the cache when it was made by the same plugin version.
 `--print-presets` scans without the cache and prints the providers, locations, presets
 and any errors.
+
+## Params
+
+`--params` lists every param, folded by its module path in the plugin's own order; the
+header shows how many there are, in how many modules, and how many are hidden (those are
+dimmed). Click a module to fold it, or use Open all and Close all. Click a param, or move
+with Up and Down, to see its id, range, default, value and flags. Drag the slider to set
+it (Shift for fine, double click for the default), or use the wheel over it or Left and
+Right. When the plugin reads back its own value text, click the field or press Return to
+type a value, then Return to set it or Escape to leave it; the keys map through a US
+layout.
+
+When the plugin begins an edit itself, from its own gui or its hardware, the params view
+jumps to that param, opening its module and scrolling it into view, unless you are
+typing or dragging there. Run `--params --clapgui` to inspect whatever you touch in the
+plugin's gui.
 
 ## Fonts
 

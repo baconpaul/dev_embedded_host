@@ -124,6 +124,8 @@ add_library(deh-app STATIC
     src/app/handheld_render.cpp
     src/app/handheld_view.cpp
     src/app/options.cpp
+    src/app/param_tree.cpp
+    src/app/params_view.cpp
     src/app/preset_browser_view.cpp
     src/app/preset_tree.cpp
     src/app/remote_controls_view.cpp

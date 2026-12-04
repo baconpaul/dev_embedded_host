@@ -32,4 +32,34 @@ const char *keyName(KeyCode k)
     return k < KeyCode::Count ? names[(size_t)k] : "unknown";
 }
 
+char keyChar(KeyCode k, bool shift)
+{
+    if (k >= KeyCode::A && k <= KeyCode::Z)
+        return (char)((shift ? 'A' : 'a') + ((int)k - (int)KeyCode::A));
+    if (int d = keyDigit(k); d >= 0)
+        return shift ? ")!@#$%^&*("[d] : (char)('0' + d);
+    switch (k) {
+    case KeyCode::Space:
+        return ' ';
+    case KeyCode::LeftBracket:
+        return shift ? '{' : '[';
+    case KeyCode::RightBracket:
+        return shift ? '}' : ']';
+    case KeyCode::Backslash:
+        return shift ? '|' : '\\';
+    case KeyCode::Comma:
+        return shift ? '<' : ',';
+    case KeyCode::Period:
+        return shift ? '>' : '.';
+    case KeyCode::Slash:
+        return shift ? '?' : '/';
+    case KeyCode::Minus:
+        return shift ? '_' : '-';
+    case KeyCode::Equal:
+        return shift ? '+' : '=';
+    default:
+        return 0;
+    }
+}
+
 } // namespace deh

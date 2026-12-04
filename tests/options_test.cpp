@@ -55,23 +55,29 @@ TEST_CASE("a bare path defaults to the clap gui with native audio")
     REQUIRE(o.runForSeconds == 0);
 }
 
-TEST_CASE("view flags combine and --all turns on all four")
+TEST_CASE("view flags combine and --all turns on all five")
 {
     auto o = ok({"--embeddedgui", "p.clap", "--remotecontrols"});
     REQUIRE_FALSE(o.clapGui);
     REQUIRE(o.embeddedGui);
     REQUIRE(o.remoteControls);
     REQUIRE_FALSE(o.presets);
+    REQUIRE_FALSE(o.params);
 
     auto a = ok({"--all", "p.clap"});
     REQUIRE(a.clapGui);
     REQUIRE(a.embeddedGui);
     REQUIRE(a.remoteControls);
     REQUIRE(a.presets);
+    REQUIRE(a.params);
 
     auto pr = ok({"--presets", "p.clap"});
     REQUIRE(pr.presets);
     REQUIRE_FALSE(pr.clapGui);
+
+    auto pa = ok({"--params", "p.clap"});
+    REQUIRE(pa.params);
+    REQUIRE_FALSE(pa.clapGui);
 
     auto pp = ok({"--print-presets", "p.clap"});
     REQUIRE(pp.printPresets);
@@ -188,6 +194,7 @@ TEST_CASE("print modes combine with each other but not with views")
     REQUIRE(fails({"--print", "--embeddedgui", "p.clap"}).find("--print") != std::string::npos);
     fails({"--remotecontrols", "--list", "p.clap"});
     fails({"--print-presets", "--presets", "p.clap"});
+    fails({"--print", "--params", "p.clap"});
     REQUIRE(fails({"--all", "--print", "p.clap"}).find("--all") != std::string::npos);
 }
 

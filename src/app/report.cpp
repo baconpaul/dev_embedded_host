@@ -59,6 +59,8 @@ std::string dialects(uint32_t d)
     return r.empty() ? "none" : r;
 }
 
+} // namespace
+
 std::string paramFlags(clap_param_info_flags f)
 {
     std::string r;
@@ -80,6 +82,8 @@ std::string paramFlags(clap_param_info_flags f)
     return r;
 }
 
+namespace
+{
 struct KnownExtension
 {
     const char *id;
