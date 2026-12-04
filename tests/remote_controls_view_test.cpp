@@ -301,6 +301,65 @@ TEST_CASE("remote wheel and arrow steps")
     CHECK(remoteNormalised(mode, 9) == Approx(1.0));
 }
 
+TEST_CASE("remote stepped params become switches or detented knobs")
+{
+    CHECK(remoteKind({0, 1, false}) == RemoteControlKind::Knob);
+    CHECK(remoteKind({0, 1, true}) == RemoteControlKind::Switch);
+    CHECK(remoteKind({0, 4, true}) == RemoteControlKind::Knob);
+
+    CHECK(remoteDetents({0, 1, false}) == 0);
+    CHECK(remoteDetents({0, 4, true}) == 5);
+    CHECK(remoteDetents({-12, 12, true}) == 25);
+    CHECK(remoteDetents({0, 127, true}) == 0);
+}
+
+TEST_CASE("remote view draws a switch in place of a knob")
+{
+    auto m = sample();
+    auto knob = render(m);
+    m.slots[0].kind = RemoteControlKind::Switch;
+    m.slots[0].normalised = 0;
+    auto off = render(m);
+    m.slots[0].normalised = 1;
+    auto on = render(m);
+
+    auto s = remote_layout::slot(0).inset(4);
+    int cx = s.x + s.w / 2, cy = s.y + 50;
+    // the knob's lit arc at the lower left is gone
+    int px, py;
+    Canvas::polar(cx, cy, 28, 225 + 10, px, py);
+    CHECK(saturated(knob.pixel(px, py)));
+    CHECK_FALSE(saturated(off.pixel(px, py)));
+    // on lights the track beside the thumb, off does not
+    CHECK(saturated(on.pixel(cx - 12, cy)));
+    CHECK_FALSE(saturated(off.pixel(cx - 12, cy)));
+
+    bool whole = true;
+    auto before = sample();
+    auto after = before;
+    after.slots[0].kind = RemoteControlKind::Switch;
+    CHECK(remoteSlotsToPaint(before, after, whole)[0]);
+}
+
+TEST_CASE("remote view marks the detents of a stepped knob")
+{
+    auto m = sample();
+    m.slots[0].normalised = 0.5;
+    auto plain = render(m);
+    m.slots[0].detents = 5;
+    auto ticked = render(m);
+    auto s = remote_layout::slot(0).inset(4);
+    int cx = s.x + s.w / 2, cy = s.y + 50;
+    // the middle of five sits at the top and carries the slot colour
+    CHECK(plain.pixel(cx, cy - 37) != ticked.pixel(cx, cy - 37));
+    CHECK(saturated(ticked.pixel(cx, cy - 37)));
+    // the first is marked but not lit
+    int px, py;
+    Canvas::polar(cx, cy, 37, 225, px, py);
+    CHECK(plain.pixel(px, py) != ticked.pixel(px, py));
+    CHECK_FALSE(saturated(ticked.pixel(px, py)));
+}
+
 namespace
 {
 class HeadlessCanvasWindow : public CanvasWindow
@@ -334,7 +393,7 @@ class HeadlessPlatform : public Platform
     PollMainLoop loop_;
 };
 
-// two params, the second read-only with a name that fills its array
+// level, read-only with a name that fills its array, a stepped switch, a stepped mode
 struct FakePlugin
 {
     clap_plugin_t plugin{};
@@ -358,22 +417,29 @@ const clap_plugin_descriptor_t kDesc{
     CLAP_VERSION_INIT, "test.views", "View Test", "Tester", "", "", "", "1.0", "", nullptr};
 
 const clap_plugin_params_t kParams{
-    [](const clap_plugin_t *) -> uint32_t { return 2; },
+    [](const clap_plugin_t *) -> uint32_t { return 4; },
     [](const clap_plugin_t *, uint32_t i, clap_param_info_t *info) {
         *info = {};
         info->id = i + 1;
         info->max_value = 1;
         if (i == 0) {
             std::strcpy(info->name, "Level");
-        } else {
+        } else if (i == 1) {
             info->flags = CLAP_PARAM_IS_READONLY;
             std::memset(info->name, 'M', sizeof(info->name));
             std::strcpy(info->module, "spill");
+        } else if (i == 2) {
+            info->flags = CLAP_PARAM_IS_STEPPED;
+            std::strcpy(info->name, "Switch");
+        } else {
+            info->flags = CLAP_PARAM_IS_STEPPED;
+            info->max_value = 4;
+            std::strcpy(info->name, "Mode");
         }
-        return i < 2;
+        return i < 4;
     },
-    [](const clap_plugin_t *, clap_id, double *v) {
-        *v = 0.25;
+    [](const clap_plugin_t *, clap_id id, double *v) {
+        *v = id > 2 ? 0 : 0.25;
         return true;
     },
     [](const clap_plugin_t *, clap_id, double, char *, uint32_t) { return false; },
@@ -540,4 +606,47 @@ TEST_CASE("remote view hears a value the plugin sends from process")
     r.instance.requestStopProcessing();
     r.instance.process(b);
     r.instance.deactivate();
+}
+
+TEST_CASE("remote view flips a switch on each click and snaps a stepped knob")
+{
+    FakeRig r;
+    RemoteControlsView view(r.platform, r.instance, {});
+    std::string err;
+    REQUIRE(view.open(err));
+    auto m = view.model();
+    CHECK(m.slots[0].kind == RemoteControlKind::Knob);
+    CHECK(m.slots[0].detents == 0);
+    CHECK(m.slots[2].kind == RemoteControlKind::Switch);
+    CHECK(m.slots[3].kind == RemoteControlKind::Knob);
+    CHECK(m.slots[3].detents == 5);
+
+    auto sw = remote_layout::slot(2);
+    int x = sw.x + sw.w / 2, y = sw.y + sw.h / 2;
+    view.onMouseDown(x, y, MouseButton::Left, 0, 1);
+    view.onMouseMove(x, y + 80, 0);
+    view.onMouseUp(x, y + 80, MouseButton::Left, 0);
+    CHECK(view.model().slots[2].normalised == 1);
+    // a double click is two flips
+    view.onMouseDown(x, y, MouseButton::Left, 0, 2);
+    view.onMouseUp(x, y, MouseButton::Left, 0);
+    CHECK(view.model().slots[2].normalised == 0);
+
+    auto mode = remote_layout::slot(3);
+    x = mode.x + mode.w / 2;
+    y = mode.y + mode.h / 2;
+    view.onMouseDown(x, y, MouseButton::Left, 0, 1);
+    view.onMouseMove(x, y - 70, 0);
+    CHECK(view.model().slots[3].normalised == Approx(0.25));
+    view.onMouseMove(x, y - 140, 0);
+    CHECK(view.model().slots[3].normalised == Approx(0.75));
+    view.onMouseUp(x, y - 140, MouseButton::Left, 0);
+
+    r.instance.idle();
+    REQUIRE(r.fake.flushed.size() == 4);
+    CHECK(r.fake.flushed[0] == 1);
+    CHECK(r.fake.flushed[1] == 0);
+    CHECK(r.fake.flushed[2] == 1);
+    CHECK(r.fake.flushed[3] == 3);
+    view.close();
 }

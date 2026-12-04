@@ -31,6 +31,12 @@ namespace deh
 
 constexpr int kRemoteSlots = CLAP_REMOTE_CONTROLS_COUNT;
 
+enum class RemoteControlKind
+{
+    Knob,
+    Switch
+};
+
 struct RemoteSlotModel
 {
     bool present{false};
@@ -39,6 +45,9 @@ struct RemoteSlotModel
     std::string name;
     std::string value;
     double normalised{0};
+    RemoteControlKind kind{RemoteControlKind::Knob};
+    // detents on a stepped knob, 0 when continuous or too many to draw
+    int detents{0};
 };
 
 // everything the remote controls view draws, so it renders without a plugin
@@ -88,6 +97,11 @@ struct ParamRange
     double max{1};
     bool stepped{false};
 };
+
+// two stepped positions make a switch
+RemoteControlKind remoteKind(const ParamRange &r);
+// positions to mark on a knob, 0 when continuous or too many to draw
+int remoteDetents(const ParamRange &r);
 
 double remoteNormalised(const ParamRange &r, double value);
 // the value after a drag of dyPixels upwards from where it started at start

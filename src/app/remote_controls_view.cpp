@@ -56,6 +56,8 @@ constexpr double kDragPixels = 200;
 constexpr double kStepPixels = 12;
 constexpr double kFineFactor = 10;
 constexpr double kWheelSteps = 100;
+// past this the ticks run together
+constexpr int kMaxDetents = 25;
 
 Color slotColour(int i)
 {
@@ -63,6 +65,46 @@ Color slotColour(int i)
         rgb(244, 96, 92),  rgb(255, 162, 64), rgb(236, 210, 72),  rgb(112, 208, 104),
         rgb(72, 200, 196), rgb(92, 152, 255), rgb(172, 124, 255), rgb(238, 112, 196)};
     return colours[(size_t)(i & 7)];
+}
+
+void drawKnob(Painter &p, double cx, double cy, double n, int detents, Color lit, Color pointer,
+              Color edge, bool readOnly, bool active)
+{
+    if (detents > 1) {
+        int at = (int)std::lround(n * (detents - 1));
+        for (int i = 0; i < detents; ++i) {
+            double a = (kKnobStart + kKnobSweep * i / (detents - 1)) * kPi / 180;
+            p.line(cx + 35 * std::sin(a), cy - 35 * std::cos(a), cx + 38 * std::sin(a),
+                   cy - 38 * std::cos(a), i == at ? lit : kKnobEdge, 1.5);
+        }
+    }
+    p.arc(cx, cy, 30, 4, kKnobStart, kKnobSweep, kTrack);
+    if (n > 0)
+        p.arc(cx, cy, 30, 4, kKnobStart, kKnobSweep * n, lit);
+    p.softCircle(cx, cy + 2, 20, 4, kShadow, 0.4);
+    if (readOnly)
+        p.fillCircle(cx, cy, 20, kKnobDark);
+    else
+        p.fillCircleShaded(cx, cy, 20, kKnobLight, kKnobDark);
+    p.strokeCircle(cx, cy, 20, edge, active ? 1.5 : 1);
+    double a = (kKnobStart + kKnobSweep * n) * kPi / 180;
+    p.line(cx + 6 * std::sin(a), cy - 6 * std::cos(a), cx + 15 * std::sin(a), cy - 15 * std::cos(a),
+           pointer, 2.5);
+}
+
+void drawSwitch(Painter &p, double cx, double cy, bool on, Color lit, Color edge, bool readOnly,
+                bool active)
+{
+    RectF track{cx - 32, cy - 16, 64, 32};
+    p.fillRoundRect(track, 16, on ? lit : kTrack);
+    p.strokeRoundRect(track, 16, edge, active ? 1.5 : 1);
+    double tx = on ? track.right() - 16 : track.x + 16;
+    p.softCircle(tx, cy + 2, 12, 3, kShadow, 0.4);
+    if (readOnly)
+        p.fillCircle(tx, cy, 12, kKnobDark);
+    else
+        p.fillCircleShaded(tx, cy, 12, kKnobLight, kKnobDark);
+    p.strokeCircle(tx, cy, 12, kKnobEdge, 1);
 }
 
 void drawSlot(Painter &p, const Rect &r, int index, const RemoteSlotModel &s, bool selected,
@@ -93,20 +135,13 @@ void drawSlot(Painter &p, const Rect &r, int index, const RemoteSlotModel &s, bo
     p.text(numberBox, number, selected ? colour : kDim, kSmallSize, Align::Start);
 
     double n = std::clamp(s.normalised, 0.0, 1.0);
-    auto arcColour = s.readOnly ? mix(colour, kTrack, 160) : colour;
+    auto lit = s.readOnly ? mix(colour, kTrack, 160) : colour;
     auto textColour = s.readOnly ? kDim : kText;
-    p.arc(cx, cy, 30, 4, kKnobStart, kKnobSweep, kTrack);
-    if (n > 0)
-        p.arc(cx, cy, 30, 4, kKnobStart, kKnobSweep * n, arcColour);
-    p.softCircle(cx, cy + 2, 20, 4, kShadow, 0.4);
-    if (s.readOnly)
-        p.fillCircle(cx, cy, 20, kKnobDark);
+    auto edge = active ? colour : kKnobEdge;
+    if (s.kind == RemoteControlKind::Switch)
+        drawSwitch(p, cx, cy, n >= 0.5, lit, edge, s.readOnly, active);
     else
-        p.fillCircleShaded(cx, cy, 20, kKnobLight, kKnobDark);
-    p.strokeCircle(cx, cy, 20, active ? colour : kKnobEdge, active ? 1.5 : 1);
-    double a = (kKnobStart + kKnobSweep * n) * kPi / 180;
-    p.line(cx + 6 * std::sin(a), cy - 6 * std::cos(a), cx + 15 * std::sin(a), cy - 15 * std::cos(a),
-           textColour, 2.5);
+        drawKnob(p, cx, cy, n, s.detents, lit, textColour, edge, s.readOnly, active);
 
     p.text(nameBox, p.fitted(s.name, nameBox.w, kNameSize), textColour, kNameSize);
     p.text(valueBox, p.fitted(s.value, valueBox.w, kNameSize), active ? colour : kDim, kNameSize);
@@ -241,10 +276,25 @@ std::array<bool, kRemoteSlots> remoteSlotsToPaint(const RemoteViewModel &a,
         auto &y = b.slots[(size_t)i];
         out[(size_t)i] = whole || x.present != y.present || x.readOnly != y.readOnly ||
                          x.name != y.name || x.value != y.value || x.normalised != y.normalised ||
+                         x.kind != y.kind || x.detents != y.detents ||
                          (a.selected == i) != (b.selected == i) ||
                          (a.active == i) != (b.active == i);
     }
     return out;
+}
+
+RemoteControlKind remoteKind(const ParamRange &r)
+{
+    return r.stepped && std::round(r.max - r.min) == 1 ? RemoteControlKind::Switch
+                                                       : RemoteControlKind::Knob;
+}
+
+int remoteDetents(const ParamRange &r)
+{
+    if (!r.stepped || r.max <= r.min)
+        return 0;
+    int n = (int)std::round(r.max - r.min) + 1;
+    return n <= kMaxDetents ? n : 0;
 }
 
 double remoteNormalised(const ParamRange &r, double value)
@@ -456,7 +506,10 @@ RemoteViewModel RemoteControlsView::model() const
         ms.present = true;
         ms.readOnly = (s.info.flags & CLAP_PARAM_IS_READONLY) != 0;
         ms.name = fixedString(s.info.name);
-        ms.normalised = remoteNormalised(range(s), s.value);
+        auto r = range(s);
+        ms.kind = remoteKind(r);
+        ms.detents = remoteDetents(r);
+        ms.normalised = remoteNormalised(r, s.value);
         char text[128] = {};
         if (!params || !params->value_to_text(plugin(), s.id, s.value, text, sizeof(text)) ||
             !text[0])
@@ -564,6 +617,12 @@ void RemoteControlsView::onMouseDown(int x, int y, MouseButton button, uint32_t 
     if (!editable(k))
         return;
     auto &s = slots_[(size_t)k];
+    auto r = range(s);
+    if (remoteKind(r) == RemoteControlKind::Switch) {
+        // every click flips, so a double click leaves it where it was
+        editOnce(k, remoteNormalised(r, s.value) >= 0.5 ? r.min : r.max);
+        return;
+    }
     if (clicks >= 2) {
         editOnce(k, s.info.default_value);
         return;
