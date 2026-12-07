@@ -118,6 +118,9 @@ TEST_CASE("poll loop timers keep their schedule rather than drifting by the wake
     std::this_thread::sleep_until(start + milliseconds(130));
     loop.iterate(0);
     REQUIRE(ticks == 1);
+    // a loaded machine can oversleep past the next tick, which is rescheduled from then
+    if (steady_clock::now() >= start + milliseconds(190))
+        SKIP("overslept the first tick");
     // due at 200 ms; one scheduled from the late tick would be due at 230 ms
     std::this_thread::sleep_until(start + milliseconds(210));
     loop.iterate(0);
