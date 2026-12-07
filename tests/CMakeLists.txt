@@ -4,7 +4,8 @@ include(${PROJECT_SOURCE_DIR}/lib/catch2/extras/Catch.cmake)
 add_library(deh-header-c-check OBJECT header_check.c)
 set_target_properties(deh-header-c-check PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_link_libraries(deh-header-c-check PRIVATE deh-clap-headers)
-if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+# not clang-cl, which takes msvc flags
+if(NOT MSVC AND CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(deh-header-c-check PRIVATE -Wall -Wextra -pedantic -Werror)
 endif()
 
