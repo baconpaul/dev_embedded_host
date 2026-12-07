@@ -18,6 +18,17 @@ set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJCXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+if(MSVC)
+    # /RTC1 will not build alongside the /O2 deh-painter needs in debug, so no target gets it
+    foreach(lang C CXX)
+        string(REPLACE "/RTC1" "" CMAKE_${lang}_FLAGS_DEBUG "${CMAKE_${lang}_FLAGS_DEBUG}")
+    endforeach()
+    add_compile_options(/utf-8 /permissive- /Zc:__cplusplus)
+endif()
+if(WIN32)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Debug CACHE STRING "build type" FORCE)
 endif()
@@ -25,6 +36,9 @@ endif()
 set(DEH_SANITIZE "" CACHE STRING
     "sanitizers for every target: address, thread, undefined, or a comma list of them")
 if(DEH_SANITIZE)
+    if(MSVC)
+        message(FATAL_ERROR "DEH_SANITIZE: not supported with MSVC")
+    endif()
     string(REPLACE "," ";" deh_sanitizers "${DEH_SANITIZE}")
     foreach(s IN LISTS deh_sanitizers)
         if(NOT s MATCHES "^(address|thread|undefined)$")
@@ -51,7 +65,10 @@ target_include_directories(deh-clap-headers INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/clap/include)
 
 add_library(deh-warnings INTERFACE)
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+# msvc first: clang-cl reads -Wall as -Weverything
+if(MSVC)
+    target_compile_options(deh-warnings INTERFACE /W3)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(deh-warnings INTERFACE -Wall -Wextra -Wno-unused-parameter)
 endif()
 
@@ -81,7 +98,7 @@ target_include_directories(deh-painter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/lib/s
 set_source_files_properties(src/canvas/stb_truetype_impl.c PROPERTIES COMPILE_OPTIONS "-w")
 target_link_libraries(deh-painter PUBLIC deh-canvas PRIVATE deh-warnings)
 # per pixel maths; unoptimised it is too slow to drag a knob in a debug build
-target_compile_options(deh-painter PRIVATE $<$<CONFIG:Debug>:-O2>)
+target_compile_options(deh-painter PRIVATE $<$<CONFIG:Debug>:$<IF:$<BOOL:${MSVC}>,/O2,-O2>>)
 
 # platform neutral host: loading, instance, queues, midi, loops, null audio
 add_library(deh-core STATIC
@@ -103,6 +120,8 @@ add_library(deh-core STATIC
 if(APPLE)
     target_sources(deh-core PRIVATE src/core/shared_library_cfbundle.cpp)
     target_link_libraries(deh-core PUBLIC "-framework CoreFoundation")
+elseif(WIN32)
+    target_sources(deh-core PRIVATE src/core/shared_library_win32.cpp)
 else()
     target_sources(deh-core PRIVATE src/core/shared_library_dlopen.cpp)
     target_link_libraries(deh-core PUBLIC ${CMAKE_DL_LIBS})
@@ -175,12 +194,22 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(WARNING "dev_embedded_host: jack not found (install libjack-jackd2-dev); "
             "the host will only have --audio null")
     endif()
+elseif(WIN32)
+    add_executable(dev_embedded_host
+        src/app/main.cpp
+        src/platform/win32/wasapi_backend.cpp
+        src/platform/win32/win32_platform.cpp
+        src/platform/win32/winmm_midi_input.cpp
+        # per monitor dpi, and utf-8 as the narrow codepage so paths and argv are utf-8
+        src/platform/win32/dev_embedded_host.manifest)
+    target_link_libraries(dev_embedded_host PRIVATE deh-app deh-keymaps deh-warnings
+        user32 gdi32 ole32 shcore winmm avrt)
 else()
     message(STATUS "dev_embedded_host: no platform layer for ${CMAKE_SYSTEM_NAME}, "
         "building core and tests only")
 endif()
 
-if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(APPLE OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_subdirectory(example/saw_filter)
 endif()
 

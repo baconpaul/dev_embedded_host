@@ -262,8 +262,11 @@ void fileTimes(const std::string &file, uint64_t &created, uint64_t &modified)
     if (::stat(file.c_str(), &st) != 0)
         return;
     modified = (uint64_t)st.st_mtime;
-#ifdef __APPLE__
+#if defined(__APPLE__)
     created = (uint64_t)st.st_birthtimespec.tv_sec;
+#elif defined(_WIN32)
+    // the windows crt's ctime is the creation time
+    created = (uint64_t)st.st_ctime;
 #endif
 }
 
@@ -741,10 +744,14 @@ bool parse(const std::string &text, Index &out, std::string &err)
 
 std::string defaultCacheDir()
 {
+#if defined(_WIN32)
+    const char *local = std::getenv("LOCALAPPDATA");
+    std::string base = local && *local ? local : ".";
+#elif defined(__APPLE__)
     const char *home = std::getenv("HOME");
-#ifdef __APPLE__
     std::string base = home ? std::string(home) + "/Library/Caches" : "/tmp";
 #else
+    const char *home = std::getenv("HOME");
     const char *xdg = std::getenv("XDG_CACHE_HOME");
     std::string base = xdg && *xdg ? xdg : home ? std::string(home) + "/.cache" : "/tmp";
 #endif

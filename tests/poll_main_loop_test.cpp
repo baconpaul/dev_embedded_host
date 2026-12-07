@@ -20,7 +20,9 @@
 
 #include <chrono>
 #include <thread>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 using namespace deh;
 
@@ -72,6 +74,15 @@ TEST_CASE("poll loop runs the before wait hook and does not block when it did wo
     REQUIRE(calls >= 3);
 }
 
+#ifdef _WIN32
+TEST_CASE("poll loop refuses fds on windows")
+{
+    PollMainLoop loop;
+    REQUIRE_FALSE(loop.addFd(0, CLAP_POSIX_FD_READ, [](uint32_t) {}));
+    REQUIRE_FALSE(loop.modifyFd(0, CLAP_POSIX_FD_READ));
+    REQUIRE_FALSE(loop.removeFd(0));
+}
+#else
 TEST_CASE("poll loop reports readable fds")
 {
     PollMainLoop loop;
@@ -95,6 +106,8 @@ TEST_CASE("poll loop reports readable fds")
     close(p[1]);
 }
 
+#endif
+
 TEST_CASE("poll loop timers keep their schedule rather than drifting by the wake latency")
 {
     using namespace std::chrono;
@@ -105,6 +118,9 @@ TEST_CASE("poll loop timers keep their schedule rather than drifting by the wake
     std::this_thread::sleep_until(start + milliseconds(130));
     loop.iterate(0);
     REQUIRE(ticks == 1);
+    // a loaded machine can oversleep past the next tick, which is rescheduled from then
+    if (steady_clock::now() >= start + milliseconds(190))
+        SKIP("overslept the first tick");
     // due at 200 ms; one scheduled from the late tick would be due at 230 ms
     std::this_thread::sleep_until(start + milliseconds(210));
     loop.iterate(0);
@@ -125,6 +141,7 @@ TEST_CASE("poll loop waits until a timer is due rather than spinning just before
     REQUIRE(passes <= 3);
 }
 
+#ifndef _WIN32
 TEST_CASE("poll loop reports a closed but registered fd once, then stops polling it")
 {
     PollMainLoop loop;
@@ -144,3 +161,4 @@ TEST_CASE("poll loop reports a closed but registered fd once, then stops polling
     REQUIRE(errors == 1);
     REQUIRE(loop.removeFd(p[0]));
 }
+#endif

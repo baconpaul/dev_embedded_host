@@ -21,7 +21,7 @@
 namespace deh
 {
 
-// a loaded plugin binary: a CFBundle on macOS, a dlopen'd .so elsewhere
+// a loaded plugin binary: a CFBundle on macOS, a dll on windows, a dlopen'd .so elsewhere
 class SharedLibrary
 {
   public:

@@ -392,7 +392,11 @@ TEST_CASE("a dangling symlink in a preset folder skips only itself")
     TempDir t;
     gFake = {};
     gFake.dir = t.path.string();
-    fs::create_symlink(t.path / "nowhere.tst", t.path / "a_dangling.tst");
+    std::error_code ec;
+    fs::create_symlink(t.path / "nowhere.tst", t.path / "a_dangling.tst", ec);
+    // windows makes symlinks only with developer mode or an elevated process
+    if (ec)
+        SKIP("cannot make a symlink here: " << ec.message());
     write(t.path / "b.tst", "Bass");
     write(t.path / "c.tst", "Pad");
     write(t.path / "Sub" / "d.tst", "Lead");

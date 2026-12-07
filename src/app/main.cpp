@@ -24,6 +24,10 @@
 #if DEH_HAVE_JACK
 #include "platform/linux/jack_backend.h"
 #endif
+#elif defined(_WIN32)
+#include "platform/win32/win32_platform.h"
+
+#include <ole2.h>
 #endif
 
 namespace
@@ -40,6 +44,16 @@ constexpr int kNoDisplay = 77;
 
 int main(int argc, char **argv)
 {
+#if defined(_WIN32)
+    // the manifest makes argv and narrow paths utf-8; the console has to be told too
+    SetConsoleOutputCP(CP_UTF8);
+    // a single threaded apartment with ole, as plugin guis expect of a host's main thread
+    OleInitialize(nullptr);
+    struct OleScope
+    {
+        ~OleScope() { OleUninitialize(); }
+    } ole;
+#endif
     deh::NativeServices services;
 #if defined(__APPLE__)
     services.makePlatform = []() -> std::unique_ptr<deh::Platform> {
@@ -65,6 +79,10 @@ int main(int argc, char **argv)
         return nullptr;
     };
 #endif
+#elif defined(_WIN32)
+    services.makePlatform = deh::makeWin32Platform;
+    services.makeAudio = deh::makeWasapiBackend;
+    services.makeMidi = deh::makeWinMmMidiInput;
 #endif
     return deh::runApp(argc, argv, services);
 }

@@ -20,6 +20,9 @@ if(APPLE)
     target_sources(saw-filter-core PRIVATE gui_mac.mm)
     set_source_files_properties(gui_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(saw-filter-core PUBLIC "-framework Cocoa")
+elseif(WIN32)
+    target_sources(saw-filter-core PRIVATE gui_win32.cpp)
+    target_link_libraries(saw-filter-core PUBLIC user32 gdi32)
 else()
     find_package(X11 REQUIRED)
     target_sources(saw-filter-core PRIVATE gui_x11.cpp)
@@ -43,6 +46,9 @@ if(APPLE)
         MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
         MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION}
         MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in)
+elseif(WIN32)
+    # a dll exports only what is marked, so clap_entry is all there is
+    set_target_properties(saw_filter PROPERTIES PREFIX "" SUFFIX ".clap")
 else()
     set_target_properties(saw_filter PROPERTIES PREFIX "" SUFFIX ".clap")
     # the static libraries' symbols stay inside, so only clap_entry is exported

@@ -489,3 +489,45 @@ or a main thread flush reaches observers as `paramGestureBegan`, and the view se
 param, opens its module and centres it when it was out of view. Host edits carry no
 gesture, so the view's own slider never triggers it, and a drag or type-in under way in
 the view is left alone. Gesture ends are not passed on; nothing needs them yet.
+
+## D17. The Windows port
+
+Built as D13 sketched, with MSVC (VS 2022) and Ninja:
+
+- **Platform** (`src/platform/win32`): one top level `HWND` per view. The clap parent is the
+  window itself (`CLAP_WINDOW_API_WIN32`, physical pixels, `set_scale` from the monitor's
+  dpi); a dpi change leaves its size alone, as the plugin's size is in physical pixels.
+  Canvas windows keep logical sizes and draw at the monitor's scale through
+  `SetDIBitsToDevice`, following `WM_DPICHANGED`. Keys come as set 1 scan codes
+  (`keyFromWin32Scancode`), which for the main block are linux input codes, so the table
+  leans on the evdev one and adds the E0 arrows and keypad enter.
+- **Loop:** our own timer schedule on `MsgWaitForMultipleObjectsEx`, under
+  `timeBeginPeriod(1)` so a 17 ms tick is not rounded to 31. Posted work is a window
+  message to a message only window, plus a 10 ms `SetTimer` on it, so timers and posted
+  work keep running while Windows or a plugin runs a modal loop (a window drag, a popup
+  menu). No `posix-fd-support`: the host does not offer it on Windows, and `PollMainLoop`
+  there waits on a condition variable and refuses fds.
+- **Manifest:** per monitor v2 dpi awareness, and UTF-8 as the process code page, so
+  argv, `std::filesystem` and `fopen` all take the UTF-8 strings the rest of the code uses.
+  `main` initialises OLE, a single threaded apartment as plugin guis expect.
+- **Audio:** shared mode WASAPI, event driven, stereo float at the requested rate with
+  `AUTOCONVERTPCM`, like the mac output unit converting. A default device change or a
+  lost device reopens the stream on the new default from the main thread poll. The audio
+  thread joins MMCSS "Pro Audio". The host clock for MIDI placement is the performance
+  counter.
+- **MIDI:** WinMM `midiInOpen`, one handle per selected input. Inputs may call back on
+  different threads, so delivery into the single producer queue is serialised with a
+  spin flag. WinMM inputs are exclusive; one held by another program is skipped with a
+  message.
+- **Close:** Ctrl+C works through the existing SIGINT path; closing the console window is
+  caught with a console control handler, which posts the quit and waits for the shutdown.
+- **Saw Filter:** a Win32 child window with its own `SetTimer`; it asks the host for no
+  timer support on Windows. The class is unregistered with the last view so an unloaded
+  dll leaves nothing behind.
+- **Tests:** ctest has no `sh` on Windows, so `tests/expect_output.cmake` does the same job
+  and skips by printing a line the tests match with `SKIP_REGULAR_EXPRESSION`. The smoke
+  tests look for Six Sines, then Surge XT, in `%CommonProgramFiles%/CLAP`. The dangling
+  symlink preset test skips without developer mode, which Windows needs to make one.
+
+Not done: clang-cl and MinGW builds, ASIO, and a log-off or shutdown with windows open
+(Windows sends those console events only to processes without windows).

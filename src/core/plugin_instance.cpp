@@ -893,8 +893,11 @@ const void *PluginInstance::hostGetExtension(const clap_host_t *h, const char *i
         return &gui;
     if (!std::strcmp(id, CLAP_EXT_TIMER_SUPPORT))
         return &timers;
+#ifndef _WIN32
+    // windows has no posix fds for a plugin to hand over
     if (!std::strcmp(id, CLAP_EXT_POSIX_FD_SUPPORT))
         return &posixFd;
+#endif
     if (!std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS) ||
         !std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS_COMPAT))
         return &remoteControls;

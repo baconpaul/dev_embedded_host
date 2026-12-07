@@ -18,6 +18,7 @@
 #include "platform.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -27,7 +28,8 @@
 namespace deh
 {
 
-// a poll() based main loop for headless runs and for platforms without their own loop
+// a poll() based main loop for headless runs and for platforms without their own loop; on
+// windows it has no fds and waits on a condition variable instead
 class PollMainLoop : public MainLoop
 {
   public:
@@ -78,6 +80,11 @@ class PollMainLoop : public MainLoop
     TimerId nextTimer_{1};
     bool quit_{false};
     int wakeRead_{-1}, wakeWrite_{-1};
+#ifdef _WIN32
+    // under postedLock_
+    bool woken_{false};
+    std::condition_variable wakeCv_;
+#endif
     std::mutex postedLock_;
     std::vector<std::function<void()>> posted_;
     std::function<bool()> beforeWait_;

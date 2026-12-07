@@ -6,7 +6,7 @@ code has had one review pass, but it is still a work in progress. Don't run a sh
 expect it to change often, pull updates regularly, and come and chat about it on the
 sndstation Discord.
 
-A CLAP test host for macOS and Linux which shows a plugin's own gui (`clap.gui`), its
+A CLAP test host for macOS, Linux and Windows which shows a plugin's own gui (`clap.gui`), its
 remote control pages, its presets, and an emulated handheld for the
 `clap.embedded-hardware/2` draft extension, as merged into clap's `next` branch. It ships an
 example plugin, Saw Filter, which uses the gui, remote controls and the handheld.
@@ -19,6 +19,9 @@ cmake -B build -G Ninja
 cmake --build build
 ctest --test-dir build
 ```
+
+On Windows, build from a Visual Studio 2022 x64 developer prompt (MSVC; CMake and Ninja
+come with Visual Studio). Windows 10 or later; nothing beyond the Windows SDK is needed.
 
 macOS needs Xcode's command line tools. Linux needs the libX11 headers (`libx11-dev`).
 JACK is optional and found through pkg-config (`pkg-config`, `libjack-jackd2-dev`); without
@@ -39,6 +42,7 @@ build/dev_embedded_host "~/Library/Audio/Plug-Ins/CLAP/Six Sines.clap"   # the p
 build/dev_embedded_host --all build/saw_filter.clap                      # gui, remote controls, handheld, presets, params
 build/dev_embedded_host --validate build/saw_filter.clap                 # embedded checks, exit 1 on failure
 pw-jack build/dev_embedded_host --embeddedgui build/saw_filter.clap      # Linux
+build\dev_embedded_host.exe --all build\saw_filter.clap                  # Windows
 ```
 
 | option | |
@@ -68,7 +72,9 @@ options (`--list`, `--print`, `--validate`, `--print-presets`) print and exit, s
 be given with a view option. Several of them can be given at once; they run in the order
 list, validate, print, print-presets, and the exit code is the first failure.
 
-Audio inputs are fed silence. MIDI comes from CoreMIDI on macOS and JACK MIDI on Linux.
+Audio inputs are fed silence. MIDI comes from CoreMIDI on macOS, JACK MIDI on Linux and
+WinMM on Windows. Windows audio is shared mode WASAPI on the default output, converted to
+the requested rate, and follows the default device when it changes.
 
 ## The handheld
 

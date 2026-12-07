@@ -1,0 +1,52 @@
+# usage: cmake [-DNEEDS=<path>] -P expect_output.cmake -- <text>... -- <command> [args...]
+# expect_output.sh for windows, where ctest has no sh: fails unless the command exits 0 and
+# its output holds every text. A skip prints "expect_output: skipped", which the tests match
+# with SKIP_REGULAR_EXPRESSION, as a script cannot exit 77 before cmake 3.29.
+
+# the arguments after the script's own --
+set(args "")
+set(seen_script FALSE)
+set(seen_dashes FALSE)
+math(EXPR last "${CMAKE_ARGC} - 1")
+foreach(i RANGE ${last})
+    set(a "${CMAKE_ARGV${i}}")
+    if(seen_dashes)
+        list(APPEND args "${a}")
+    elseif(seen_script AND a STREQUAL "--")
+        set(seen_dashes TRUE)
+    elseif(a STREQUAL "-P")
+        set(seen_script TRUE)
+    endif()
+endforeach()
+
+list(FIND args "--" split)
+if(split LESS 0)
+    message(FATAL_ERROR "usage: expect_output.cmake -- <text>... -- <command> [args...]")
+endif()
+list(SUBLIST args 0 ${split} texts)
+math(EXPR first "${split} + 1")
+list(SUBLIST args ${first} -1 command)
+if(NOT command)
+    message(FATAL_ERROR "usage: expect_output.cmake -- <text>... -- <command> [args...]")
+endif()
+
+if(DEFINED NEEDS AND NOT EXISTS "${NEEDS}")
+    message("expect_output: skipped, there is no ${NEEDS}")
+    return()
+endif()
+
+execute_process(COMMAND ${command} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+message("${out}")
+if(rc EQUAL 77)
+    message("expect_output: skipped")
+    return()
+endif()
+if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "expect_output: exit code ${rc}")
+endif()
+foreach(t IN LISTS texts)
+    string(FIND "${out}" "${t}" at)
+    if(at LESS 0)
+        message(FATAL_ERROR "expect_output: missing '${t}'")
+    endif()
+endforeach()

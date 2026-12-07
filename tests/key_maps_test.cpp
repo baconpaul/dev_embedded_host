@@ -140,6 +140,9 @@ TEST_CASE("every key table reaches every key")
 {
     auto mac = coverage(0, 0x7f, [](uint32_t c) { return keyFromMacKeyCode((uint16_t)c); });
     auto x11 = coverage(0, 0xff, keyFromX11Keycode);
+    auto win = coverage(0, 0xff, keyFromWin32Scancode);
+    for (auto &[k, n] : coverage(0xE000, 0xE0ff, keyFromWin32Scancode))
+        win[k] += n;
     std::map<KeyCode, int> keysyms;
     for (auto &[k, n] : coverage(0x20, 0x7e, keyFromX11Keysym))
         keysyms[k] += n;
@@ -151,11 +154,13 @@ TEST_CASE("every key table reaches every key")
         CHECK(mac[k] >= 1);
         CHECK(x11[k] >= 1);
         CHECK(keysyms[k] >= 1);
+        CHECK(win[k] >= 1);
     }
     // letters and digits each come from one physical key
     for (int i = (int)KeyCode::A; i <= (int)KeyCode::Digit9; ++i) {
         CHECK(mac[(KeyCode)i] == 1);
         CHECK(x11[(KeyCode)i] == 1);
+        CHECK(win[(KeyCode)i] == 1);
     }
 }
 
@@ -200,4 +205,31 @@ TEST_CASE("key tracker reports repeats and releases what is held")
     t.releaseAll([&](KeyCode k) { released += std::string(keyName(k)) + ";"; });
     CHECK(released == "up;left shift;");
     CHECK_FALSE(t.isDown(KeyCode::Up));
+}
+
+TEST_CASE("windows scan codes map by position like the mac table")
+{
+    // kVK code and set 1 scan code, 0xE000 for extended, for the same key on an ansi board
+    struct Pair
+    {
+        uint16_t mac;
+        uint32_t win;
+    };
+    Pair pairs[] = {{0x00, 0x1E},   {0x0C, 0x10},   {0x0D, 0x11},   {0x06, 0x2C},
+                    {0x07, 0x2D},   {0x01, 0x1F},   {0x12, 0x02},   {0x1D, 0x0B},
+                    {0x24, 0x1C},   {0x30, 0x0F},   {0x31, 0x39},   {0x35, 0x01},
+                    {0x38, 0x2A},   {0x3C, 0x36},   {0x7A, 0x3B},   {0x6F, 0x58},
+                    {0x7B, 0xE04B}, {0x7C, 0xE04D}, {0x7D, 0xE050}, {0x7E, 0xE048}};
+    for (auto &p : pairs) {
+        INFO("mac " << p.mac << " win " << p.win);
+        CHECK(keyFromMacKeyCode(p.mac) == keyFromWin32Scancode(p.win));
+        CHECK(keyFromMacKeyCode(p.mac) != KeyCode::Unknown);
+    }
+    // keypad enter is another return; the plain keypad arrows are not arrows
+    CHECK(keyFromWin32Scancode(0xE01C) == KeyCode::Return);
+    CHECK(keyFromWin32Scancode(0x48) == KeyCode::Unknown);
+    CHECK(keyFromWin32Scancode(0x4B) == KeyCode::Unknown);
+    // an extended code is never its plain key: E0 2A is the fake shift some keys send
+    CHECK(keyFromWin32Scancode(0xE02A) == KeyCode::Unknown);
+    CHECK(keyFromWin32Scancode(0) == KeyCode::Unknown);
 }

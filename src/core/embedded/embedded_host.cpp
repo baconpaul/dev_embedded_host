@@ -21,6 +21,8 @@
 
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
+#elif defined(_WIN32)
+#include <windows.h>
 #else
 #include <time.h>
 #endif
@@ -60,6 +62,17 @@ uint64_t rawNs()
     if (tb.numer == tb.denom)
         return t;
     return (uint64_t)((unsigned __int128)t * tb.numer / tb.denom);
+#elif defined(_WIN32)
+    static const uint64_t freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return (uint64_t)f.QuadPart;
+    }();
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    // split so the multiply cannot overflow
+    uint64_t t = (uint64_t)c.QuadPart;
+    return t / freq * 1000000000ull + t % freq * 1000000000ull / freq;
 #else
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
