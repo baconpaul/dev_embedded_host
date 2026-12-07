@@ -65,10 +65,11 @@ target_include_directories(deh-clap-headers INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/clap/include)
 
 add_library(deh-warnings INTERFACE)
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(deh-warnings INTERFACE -Wall -Wextra -Wno-unused-parameter)
-elseif(MSVC)
+# msvc first: clang-cl reads -Wall as -Weverything
+if(MSVC)
     target_compile_options(deh-warnings INTERFACE /W3)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(deh-warnings INTERFACE -Wall -Wextra -Wno-unused-parameter)
 endif()
 
 # software canvas for the host views and the example plugin; pic as it goes into a plugin too

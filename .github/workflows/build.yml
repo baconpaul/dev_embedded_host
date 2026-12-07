@@ -28,8 +28,9 @@ jobs:
             cxx: cl
           - name: Windows clang
             os: windows-latest
-            cc: clang-cl
-            cxx: clang-cl
+            # visual studio's own, as the standalone llvm on the runner is older than its stl wants
+            cc: $env:VCINSTALLDIR/Tools/Llvm/x64/bin/clang-cl.exe
+            cxx: $env:VCINSTALLDIR/Tools/Llvm/x64/bin/clang-cl.exe
 
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +61,7 @@ jobs:
         if: runner.os == 'Windows'
         run: >
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          "-DCMAKE_C_COMPILER=${{ matrix.cc }}" "-DCMAKE_CXX_COMPILER=${{ matrix.cxx }}"
 
       - name: Build
         run: cmake --build build
