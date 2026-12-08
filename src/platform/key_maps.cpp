@@ -362,4 +362,28 @@ KeyCode keyFromX11Keysym(uint32_t keysym)
     }
 }
 
+KeyCode keyFromWin32Scancode(uint32_t scancode)
+{
+    // the E0 prefixed keys we bind sit where the plain keypad keys of the same code would
+    switch (scancode) {
+    case 0xE01C:
+        return KeyCode::Return;
+    case 0xE048:
+        return KeyCode::Up;
+    case 0xE04B:
+        return KeyCode::Left;
+    case 0xE04D:
+        return KeyCode::Right;
+    case 0xE050:
+        return KeyCode::Down;
+    default:
+        break;
+    }
+    // the main block's set 1 codes are linux input codes, which the evdev table holds plus 8;
+    // that table's own extended entries start at 96, past every set 1 code below
+    if (scancode == 0 || scancode > 0x58)
+        return KeyCode::Unknown;
+    return keyFromX11Keycode(scancode + 8);
+}
+
 } // namespace deh

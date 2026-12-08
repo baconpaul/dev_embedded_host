@@ -139,7 +139,8 @@ bool sameLocation(const Preset &p, uint32_t kind, const std::string &location,
 std::string serialise(const Index &index);
 bool parse(const std::string &text, Index &out, std::string &err);
 
-// $HOME/Library/Caches or $XDG_CACHE_HOME or $HOME/.cache, then dev_embedded_host/presets
+// $HOME/Library/Caches, $XDG_CACHE_HOME or $HOME/.cache, or %LOCALAPPDATA% on windows,
+// then dev_embedded_host/presets
 std::string defaultCacheDir();
 std::string cacheFile(const std::string &dir, const std::string &pluginId);
 bool saveCache(const std::string &dir, const Index &index, std::string &err);

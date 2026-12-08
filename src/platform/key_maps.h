@@ -22,7 +22,7 @@
 namespace deh
 {
 
-// both tables are plain numbers so each builds and is tested on either platform
+// the tables are plain numbers so each builds and is tested on any platform
 
 // an NSEvent keyCode (a kVK_ virtual key, positional on an ansi keyboard)
 KeyCode keyFromMacKeyCode(uint16_t keyCode);
@@ -30,6 +30,9 @@ KeyCode keyFromMacKeyCode(uint16_t keyCode);
 KeyCode keyFromX11Keycode(uint32_t keycode);
 // an X11 keysym from XLookupKeysym(event, 0), for servers without evdev keycodes
 KeyCode keyFromX11Keysym(uint32_t keysym);
+// a windows set 1 scan code from a key message's lParam, ored with 0xE000 when its extended
+// bit is set; positional like the others
+KeyCode keyFromWin32Scancode(uint32_t scancode);
 
 } // namespace deh
 

@@ -386,7 +386,12 @@ int runApp(int argc, char **argv, const NativeServices &services)
         std::printf("%s", usageText().c_str());
         return 0;
     }
-    o.pluginPath = expandHome(o.pluginPath, std::getenv("HOME"));
+    const char *home = std::getenv("HOME");
+#ifdef _WIN32
+    if (!home || !*home)
+        home = std::getenv("USERPROFILE");
+#endif
+    o.pluginPath = expandHome(o.pluginPath, home);
 
     if (!o.list && !o.print && !o.printPresets)
         return runViews(o, services);

@@ -87,7 +87,7 @@ std::string expandHome(const std::string &path, const char *home)
 {
     if (!home || path.empty() || path[0] != '~')
         return path;
-    if (path.size() == 1 || path[1] == '/')
+    if (path.size() == 1 || path[1] == '/' || path[1] == '\\')
         return std::string(home) + path.substr(1);
     return path;
 }

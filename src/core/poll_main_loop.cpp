@@ -19,15 +19,18 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
+#endif
 
 namespace deh
 {
 
 PollMainLoop::PollMainLoop() : mainThread_(std::this_thread::get_id())
 {
+#ifndef _WIN32
     int p[2];
     if (pipe(p) == 0) {
         wakeRead_ = p[0];
@@ -37,14 +40,17 @@ PollMainLoop::PollMainLoop() : mainThread_(std::this_thread::get_id())
             fcntl(fd, F_SETFD, FD_CLOEXEC);
         }
     }
+#endif
 }
 
 PollMainLoop::~PollMainLoop()
 {
+#ifndef _WIN32
     if (wakeRead_ >= 0)
         close(wakeRead_);
     if (wakeWrite_ >= 0)
         close(wakeWrite_);
+#endif
 }
 
 MainLoop::TimerId PollMainLoop::addTimer(uint32_t periodMs, std::function<void()> fn)
@@ -62,10 +68,15 @@ void PollMainLoop::removeTimer(TimerId id)
 
 bool PollMainLoop::addFd(int fd, uint32_t flags, FdCallback fn)
 {
+#ifdef _WIN32
+    // nothing to poll them with; the host does not offer posix-fd-support here
+    return false;
+#else
     if (fd < 0 || fds_.count(fd))
         return false;
     fds_[fd] = {flags, std::move(fn)};
     return true;
+#endif
 }
 
 bool PollMainLoop::modifyFd(int fd, uint32_t flags)
@@ -95,10 +106,18 @@ void PollMainLoop::post(std::function<void()> fn)
 
 void PollMainLoop::wake()
 {
+#ifdef _WIN32
+    {
+        std::lock_guard<std::mutex> g(postedLock_);
+        woken_ = true;
+    }
+    wakeCv_.notify_one();
+#else
     if (wakeWrite_ < 0)
         return;
     char c = 1;
     [[maybe_unused]] auto r = write(wakeWrite_, &c, 1);
+#endif
 }
 
 void PollMainLoop::run()
@@ -178,6 +197,15 @@ void PollMainLoop::iterate(int maxWaitMs)
     if (quit_)
         return;
 
+#ifdef _WIN32
+    std::unique_lock<std::mutex> l(postedLock_);
+    auto ready = [this] { return woken_ || !posted_.empty(); };
+    if (wait < 0)
+        wakeCv_.wait(l, ready);
+    else
+        wakeCv_.wait_for(l, std::chrono::milliseconds(wait), ready);
+    woken_ = false;
+#else
     std::vector<pollfd> pfds;
     if (wakeRead_ >= 0)
         pfds.push_back({wakeRead_, POLLIN, 0});
@@ -222,6 +250,7 @@ void PollMainLoop::iterate(int maxWaitMs)
         auto fn = it->second.fn;
         fn(flags);
     }
+#endif
 }
 
 } // namespace deh

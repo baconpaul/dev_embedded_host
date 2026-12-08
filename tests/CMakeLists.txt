@@ -48,13 +48,23 @@ catch_discover_tests(deh_tests
     PROPERTIES TIMEOUT 120)
 
 # the host exits 77 when it has no display, which skips the window tests
-set(expect sh ${CMAKE_CURRENT_SOURCE_DIR}/expect_output.sh)
+if(WIN32)
+    # ctest has no sh here; the cmake script prints a line to skip instead
+    set(expect ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/expect_output.cmake --)
+    set(skip_properties SKIP_REGULAR_EXPRESSION "expect_output: skipped")
+else()
+    set(expect sh ${CMAKE_CURRENT_SOURCE_DIR}/expect_output.sh)
+    set(skip_properties SKIP_RETURN_CODE 77)
+endif()
 set(views --audio null --midi-in none --run-for 2)
 
 if(TARGET dev_embedded_host AND TARGET saw_filter)
     if(APPLE)
         set(saw_filter_path $<TARGET_BUNDLE_DIR:saw_filter>)
         set(saw_filter_gui_api cocoa)
+    elseif(WIN32)
+        set(saw_filter_path $<TARGET_FILE:saw_filter>)
+        set(saw_filter_gui_api win32)
     else()
         set(saw_filter_path $<TARGET_FILE:saw_filter>)
         set(saw_filter_gui_api x11)
@@ -125,7 +135,7 @@ if(TARGET dev_embedded_host AND TARGET saw_filter)
         saw_filter_remotecontrols saw_filter_clapgui_remotecontrols saw_filter_all
         saw_filter_embeddedgui saw_filter_params saw_filter_embeddedgui_vertical
         saw_filter_validate_vertical
-        PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+        PROPERTIES ${skip_properties} TIMEOUT 30)
 endif()
 
 # smoke tests on an installed plugin, skipped when there is none
@@ -136,15 +146,27 @@ if(TARGET dev_embedded_host)
         set(test_plugin "${DEH_TEST_PLUGIN}")
     elseif(APPLE)
         set(test_plugin "$ENV{HOME}/Library/Audio/Plug-Ins/CLAP/Six Sines.clap")
+    elseif(WIN32)
+        set(clap_dir "$ENV{CommonProgramFiles}/CLAP")
+        file(TO_CMAKE_PATH "${clap_dir}" clap_dir)
+        set(test_plugin "${clap_dir}/Six Sines.clap")
+        if(NOT EXISTS "${test_plugin}" AND EXISTS "${clap_dir}/Surge Synth Team/Surge XT.clap")
+            set(test_plugin "${clap_dir}/Surge Synth Team/Surge XT.clap")
+        endif()
     else()
         set(test_plugin "$ENV{HOME}/.clap/Six Sines.clap")
         if(NOT EXISTS "${test_plugin}" AND EXISTS "$ENV{HOME}/.clap/Surge XT.clap")
             set(test_plugin "$ENV{HOME}/.clap/Surge XT.clap")
         endif()
     endif()
-    # no semicolon in the script, as it would split the list
-    set(needs_plugin sh -c "test -e \"$1\" || exit 77 && shift && exec \"$@\"" sh
-        "${test_plugin}" ${expect})
+    if(WIN32)
+        set(needs_plugin ${CMAKE_COMMAND} "-DNEEDS=${test_plugin}"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/expect_output.cmake --)
+    else()
+        # no semicolon in the script, as it would split the list
+        set(needs_plugin sh -c "test -e \"$1\" || exit 77 && shift && exec \"$@\"" sh
+            "${test_plugin}" ${expect})
+    endif()
     set(host $<TARGET_FILE:dev_embedded_host>)
     add_test(NAME host_list
         COMMAND ${needs_plugin} " plugin" -- ${host} --list "${test_plugin}")
@@ -165,5 +187,5 @@ if(TARGET dev_embedded_host)
             -- ${host} ${views} --embeddedgui "${test_plugin}")
     set_tests_properties(host_list host_print host_validate host_print_presets host_presets
         host_embeddedgui
-        PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+        PROPERTIES ${skip_properties} TIMEOUT 30)
 endif()

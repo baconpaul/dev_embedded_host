@@ -54,7 +54,11 @@ std::string dateText(uint64_t t)
         return {};
     std::time_t tt = (std::time_t)t;
     std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &tt);
+#else
     localtime_r(&tt, &tm);
+#endif
     char buf[32];
     std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm);
     return buf;
